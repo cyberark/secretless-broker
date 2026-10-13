@@ -34,7 +34,7 @@ COPY ./internal /secretless/internal
 COPY ./pkg /secretless/pkg
 COPY ./resource-definitions /secretless/resource-definitions
 
-RUN go test -c -coverpkg="./..." ./cmd/secretless-broker && \
+RUN go test -c -covermode=atomic -coverpkg="./..." ./cmd/secretless-broker && \
     mv secretless-broker.test secretless-broker && \
     go build -o dist/$GOOS/$GOARCH/summon2 ./cmd/summon2
 

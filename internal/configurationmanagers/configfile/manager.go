@@ -1,6 +1,7 @@
 package configfile
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net/url"
@@ -76,7 +77,7 @@ func (configManager *configurationManager) registerReloadSignalHandlers(configFi
 
 			configuration, err := config.LoadFromFile(configFile)
 			if err != nil {
-				log.Fatalf(err.Error())
+				log.Fatal(err)
 			}
 			changeHandler.ConfigurationChanged(configManager.Name, configuration)
 		}
@@ -90,7 +91,7 @@ func (configManager *configurationManager) registerConfigFileWatcher(configFile 
 		syscall.Kill(syscall.Getpid(), syscall.SIGUSR1)
 	}
 
-	AttachWatcher(configFile, onChangeRunner)
+	AttachWatcher(context.Background(), configFile, onChangeRunner)
 }
 
 func (configManager *configurationManager) onGoodConfigLoad(configuration config_v2.Config,

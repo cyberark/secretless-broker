@@ -1,6 +1,7 @@
 package configfile
 
 import (
+	"context"
 	"log"
 	"time"
 
@@ -9,19 +10,31 @@ import (
 
 var logFatal = log.Fatal
 
-// AttachWatcher adds a listener of chenge event to a filepath
-func AttachWatcher(filename string, runner func()) {
+// AttachWatcher watches filename and calls runner on each change event.
+// It runs until ctx is cancelled; the returned channel closes when the
+// watcher goroutine exits.
+func AttachWatcher(ctx context.Context, filename string, runner func()) <-chan struct{} {
+	done := make(chan struct{})
+
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
 		logFatal(err)
+		close(done)
+		return done
 	}
 
 	go func() {
+		defer close(done)
 		defer watcher.Close()
 
 		for {
 			select {
-			case event := <-watcher.Events:
+			case <-ctx.Done():
+				return
+			case event, ok := <-watcher.Events:
+				if !ok {
+					return
+				}
 				if event.Op&fsnotify.Write == fsnotify.Write {
 					log.Printf("WARN: Watched file '%s' modified!", filename)
 					go runner()
@@ -30,18 +43,26 @@ func AttachWatcher(filename string, runner func()) {
 					log.Printf("WARN: Watched file '%s' has been removed!",
 						filename)
 
-					// Some editors remove the old file and replace it with a new one
-					// so we need to give it a bit of time and try to reattach the notifier
-					time.Sleep(1 * time.Second)
+					// Some editors remove the old file and replace it with a new one.
+					// Wait briefly before trying to reattach; honour context cancellation
+					// so the goroutine exits promptly during shutdown or tests.
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(1 * time.Second):
+					}
+
 					log.Printf("WARN: Trying to reattach to '%s'...", filename)
-					AttachWatcher(filename, runner)
+					AttachWatcher(ctx, filename, runner) // done channel intentionally discarded
 
 					// If the file disappeared, we know it changed so run the trigger
 					go runner()
 				}
-			case err := <-watcher.Errors:
+			case err, ok := <-watcher.Errors:
+				if !ok {
+					return
+				}
 				log.Println("error:", err)
-				break
 			}
 		}
 	}()
@@ -52,4 +73,6 @@ func AttachWatcher(filename string, runner func()) {
 		logFatal(err)
 		watcher.Close()
 	}
+
+	return done
 }

@@ -1,6 +1,7 @@
 FROM ruby:3-slim-trixie
 
 RUN apt-get -y update && \
+    apt-get -y install --only-upgrade perl-base && \
     apt-get -y install build-essential && \
     mkdir -p /tmp/gems
 

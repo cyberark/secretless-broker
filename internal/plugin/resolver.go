@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"sort"
@@ -17,6 +18,7 @@ type Resolver struct {
 	ProviderFactories map[string]func(plugin_v1.ProviderOptions) (plugin_v1.Provider, error)
 	Providers         map[string]plugin_v1.Provider
 	LogFatalf         func(string, ...interface{})
+	mu                sync.Mutex
 }
 
 // NewResolver instantiates providers based on the name and ProviderOptions
@@ -40,10 +42,8 @@ func NewResolver(
 
 // Provider finds or creates a named provider.
 func (resolver *Resolver) Provider(name string) (provider plugin_v1.Provider, err error) {
-	mutex := &sync.Mutex{}
-
-	mutex.Lock()
-	defer mutex.Unlock()
+	resolver.mu.Lock()
+	defer resolver.mu.Unlock()
 
 	if provider = resolver.Providers[name]; provider != nil {
 		return
@@ -174,7 +174,7 @@ func (resolver *Resolver) Resolve(credentials []*config_v2.Credential) (map[stri
 		// Sort the error strings to provide deterministic output
 		sort.Strings(errorStrings)
 
-		err = fmt.Errorf(strings.Join(errorStrings, "\n"))
+		err = errors.New(strings.Join(errorStrings, "\n"))
 	}
 
 	return result, err

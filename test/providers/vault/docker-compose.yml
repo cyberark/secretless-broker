@@ -10,7 +10,7 @@ services:
 
   test:
     image: secretless-dev
-    command: go test -v -coverpkg="../../../..." -coverprofile="/test-coverage/cover.out" ./test/providers/vault
+    command: go test -v -covermode=atomic -coverpkg="../../../..." -coverprofile="/test-coverage/cover.out" ./test/providers/vault
     user: secretless
     environment:
       SB_RUN_COVERAGE: "true"

@@ -39,6 +39,7 @@ function run_unit_tests() {
         -v \
         -timeout 3m \
         -vet=off \
+        -race \
         -coverprofile="./$junit_output_dir/c.out" \
         ./cmd/secretless-broker... \
         ./cmd/summon2... \

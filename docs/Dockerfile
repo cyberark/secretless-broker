@@ -1,7 +1,5 @@
-FROM ruby:3-slim-trixie
-RUN apt-get -y update && \
-    apt-get -y install --only-upgrade perl-base && \
-    rm -rf /var/lib/apt/lists/*
+FROM ruby:3.4.10-alpine3.24
+RUN apk add --no-cache build-base
 RUN gem update --system
 RUN gem install bundler jekyll
 RUN mkdir /src

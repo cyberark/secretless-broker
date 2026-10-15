@@ -1,8 +1,6 @@
-FROM ruby:3-slim-trixie
+FROM ruby:3.4.10-alpine3.24
 
-RUN apt-get -y update && \
-    apt-get -y install --only-upgrade perl-base && \
-    apt-get -y install build-essential && \
+RUN apk add --no-cache build-base && \
     mkdir -p /tmp/gems
 
 WORKDIR /tmp/gems

@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -8,9 +9,11 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	plugin_v1 "github.com/cyberark/secretless-broker/internal/plugin/v1"
 	"github.com/cyberark/secretless-broker/internal/providers"
+	providererrors "github.com/cyberark/secretless-broker/internal/providers/errors"
 	config_v2 "github.com/cyberark/secretless-broker/pkg/secretless/config/v2"
 )
 
@@ -151,4 +154,132 @@ func TestResolverConcurrentProvider(t *testing.T) {
 		assert.Same(t, constructedProvider, p,
 			"goroutine %d got a different provider instance", i)
 	}
+}
+
+// fakeProvider returns a canned ProviderResponse for every requested id, or
+// fails the id with the error mapped to it in errs, if any.
+type fakeProvider struct {
+	name     string
+	response plugin_v1.ProviderResponse
+	errs     map[string]error
+}
+
+func (p *fakeProvider) GetName() string { return p.name }
+
+func (p *fakeProvider) GetValues(ids ...string) (map[string]plugin_v1.ProviderResponse, error) {
+	responses := make(map[string]plugin_v1.ProviderResponse, len(ids))
+	for _, id := range ids {
+		if err, ok := p.errs[id]; ok {
+			responses[id] = plugin_v1.ProviderResponse{Error: err}
+			continue
+		}
+		responses[id] = p.response
+	}
+	return responses, nil
+}
+
+func newFakeResolver(providerList ...*fakeProvider) plugin_v1.Resolver {
+	factories := make(map[string]func(plugin_v1.ProviderOptions) (plugin_v1.Provider, error))
+	for _, p := range providerList {
+		factories[p.name] = func(plugin_v1.ProviderOptions) (plugin_v1.Provider, error) {
+			return p, nil
+		}
+	}
+	return NewResolver(factories, nil, func(format string, args ...interface{}) {
+		panic(fmt.Errorf(format, args...))
+	})
+}
+
+func TestResolver_CredentialFetchError(t *testing.T) {
+	t.Run("preserves *CredentialFetchError as a typed value", func(t *testing.T) {
+		cfe := &providererrors.CredentialFetchError{
+			Code:     providererrors.ErrRetrieveFailed,
+			Provider: "conjur",
+			Message:  "variable 'db/password' could not be retrieved",
+		}
+		resolver := newFakeResolver(&fakeProvider{
+			name:     "conjur",
+			response: plugin_v1.ProviderResponse{Error: cfe},
+		})
+
+		values, err := resolver.Resolve([]*config_v2.Credential{
+			{Name: "password", From: "conjur", Get: "db/password"},
+		})
+
+		assert.Empty(t, values)
+		var got *providererrors.CredentialFetchError
+		require.True(t, errors.As(err, &got), "errors.As should locate *CredentialFetchError")
+		assert.Same(t, cfe, got)
+		assert.Equal(t, providererrors.ErrRetrieveFailed, got.Code)
+		assert.Equal(t, "conjur", got.Provider)
+		assert.Contains(t, err.Error(),
+			"ERROR: Resolving credentials from provider 'conjur' failed: ")
+		assert.Contains(t, err.Error(), cfe.Error())
+	})
+
+	t.Run("each *CredentialFetchError stays reachable across providers", func(t *testing.T) {
+		conjurErr := &providererrors.CredentialFetchError{
+			Code: providererrors.ErrAuthFailed, Provider: "conjur", Message: "auth failed",
+		}
+		keychainErr := &providererrors.CredentialFetchError{
+			Code: providererrors.ErrCredentialMissing, Provider: "keychain", Message: "missing",
+		}
+		resolver := newFakeResolver(
+			&fakeProvider{name: "conjur", response: plugin_v1.ProviderResponse{Error: conjurErr}},
+			&fakeProvider{name: "keychain", response: plugin_v1.ProviderResponse{Error: keychainErr}},
+		)
+
+		_, err := resolver.Resolve([]*config_v2.Credential{
+			{Name: "a", From: "conjur", Get: "a"},
+			{Name: "b", From: "keychain", Get: "b"},
+		})
+
+		require.Error(t, err)
+		assert.ErrorIs(t, err, conjurErr)
+		assert.ErrorIs(t, err, keychainErr)
+	})
+
+	t.Run("message is deterministic regardless of map iteration order", func(t *testing.T) {
+		resolver := newFakeResolver(
+			&fakeProvider{name: "b-provider", response: plugin_v1.ProviderResponse{Error: errors.New("b failed")}},
+			&fakeProvider{name: "a-provider", response: plugin_v1.ProviderResponse{Error: errors.New("a failed")}},
+		)
+		credentials := []*config_v2.Credential{
+			{Name: "b", From: "b-provider", Get: "b"},
+			{Name: "a", From: "a-provider", Get: "a"},
+		}
+		expected := "ERROR: Resolving credentials from provider 'a-provider' failed: a failed\n" +
+			"ERROR: Resolving credentials from provider 'b-provider' failed: b failed"
+
+		for i := 0; i < 20; i++ {
+			_, err := resolver.Resolve(credentials)
+			assert.EqualError(t, err, expected)
+		}
+	})
+
+	t.Run("errors.As finds the same error first regardless of map iteration order", func(t *testing.T) {
+		// One provider, two failures with different codes. Callers such as the
+		// HTTP connector map the first match to a status code, so it must be stable.
+		authErr := &providererrors.CredentialFetchError{
+			Code: providererrors.ErrAuthFailed, Provider: "conjur", Message: "a",
+		}
+		missingErr := &providererrors.CredentialFetchError{
+			Code: providererrors.ErrCredentialMissing, Provider: "conjur", Message: "b",
+		}
+		resolver := newFakeResolver(&fakeProvider{
+			name: "conjur",
+			errs: map[string]error{"b": missingErr, "a": authErr},
+		})
+		credentials := []*config_v2.Credential{
+			{Name: "b", From: "conjur", Get: "b"},
+			{Name: "a", From: "conjur", Get: "a"},
+		}
+
+		for i := 0; i < 50; i++ {
+			_, err := resolver.Resolve(credentials)
+			var got *providererrors.CredentialFetchError
+			require.True(t, errors.As(err, &got))
+			assert.Same(t, authErr, got)
+		}
+	})
 }

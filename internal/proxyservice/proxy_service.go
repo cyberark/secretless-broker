@@ -16,6 +16,7 @@ import (
 	tcpproxy "github.com/cyberark/secretless-broker/internal/plugin/connectors/tcp"
 	v1 "github.com/cyberark/secretless-broker/internal/plugin/v1"
 	"github.com/cyberark/secretless-broker/internal/providers"
+	providererrors "github.com/cyberark/secretless-broker/internal/providers/errors"
 	v2 "github.com/cyberark/secretless-broker/pkg/secretless/config/v2"
 	logapi "github.com/cyberark/secretless-broker/pkg/secretless/log"
 	plugin2 "github.com/cyberark/secretless-broker/pkg/secretless/plugin"
@@ -176,7 +177,7 @@ func (s *proxyServices) createHTTPService(
 		curPlugin := plugins[subCfg.Connector]
 		connResources := s.connectorResources(subCfg)
 		curConnector := curPlugin.NewConnector(connResources)
-		credsRetriever := s.credsRetriever(subCfg.Credentials)
+		credsRetriever := s.credsRetriever(subCfg)
 
 		// Get the http traffic patterns to match from the connector config.
 		httpCfg, err := v2.NewHTTPConfig(subCfg.ConnectorConfig)
@@ -239,7 +240,7 @@ func (s *proxyServices) createSSHService(
 	s.logger.Infof("Starting SSH listener on %s...", netAddr.Address())
 
 	connResources := s.connectorResources(config)
-	credsRetriever := s.credsRetriever(config.Credentials)
+	credsRetriever := s.credsRetriever(config)
 
 	// TODO: NewProxyService needs to be injected
 	newSvc, err := sshproxy.NewProxyService(
@@ -272,7 +273,7 @@ func (s *proxyServices) createSSHAgentService(
 	s.logger.Infof("Starting SSH Agent listener on %s...", netAddr.Address())
 
 	connResources := s.connectorResources(config)
-	credsRetriever := s.credsRetriever(config.Credentials)
+	credsRetriever := s.credsRetriever(config)
 
 	// TODO: NewProxyService needs to be injected
 	newSvc, err := sshagentproxy.NewProxyService(
@@ -322,7 +323,7 @@ func (s *proxyServices) createTCPService(
 
 	connResources := s.connectorResources(config)
 	svcConnector := pluginInst.NewConnector(connResources)
-	credsRetriever := s.credsRetriever(config.Credentials)
+	credsRetriever := s.credsRetriever(config)
 
 	// TODO: NewTCPProxyFunc needs to be injected
 	newSvc, err := tcpproxy.NewProxyService(
@@ -349,11 +350,37 @@ func (s *proxyServices) loggerFor(name string) logapi.Logger {
 	return s.logger.CopyWith(name, s.logger.DebugEnabled())
 }
 
+// credsRetriever returns a CredentialsRetriever for the given service. Any
+// *CredentialFetchError in the error returned by the Resolver that lacks a
+// ServiceName is annotated with the service's secretless.yml key, since
+// providers have no access to it.
 func (s *proxyServices) credsRetriever(
-	creds []*v2.Credential,
+	svc v2.Service,
 ) internal.CredentialsRetriever {
 	return func() (map[string][]byte, error) {
-		return s.resolver.Resolve(creds)
+		creds, err := s.resolver.Resolve(svc.Credentials)
+		injectServiceName(err, svc.Name)
+		return creds, err
+	}
+}
+
+// injectServiceName sets ServiceName on every *CredentialFetchError in err's
+// tree (including errors.Join'd and multi-%w errors) that has none. A tree
+// walk is used rather than a single errors.As call, which would only reach
+// the first match.
+func injectServiceName(err error, serviceName string) {
+	switch e := err.(type) {
+	case nil:
+	case *providererrors.CredentialFetchError:
+		if e.ServiceName == "" {
+			e.ServiceName = serviceName
+		}
+	case interface{ Unwrap() []error }:
+		for _, inner := range e.Unwrap() {
+			injectServiceName(inner, serviceName)
+		}
+	case interface{ Unwrap() error }:
+		injectServiceName(e.Unwrap(), serviceName)
 	}
 }
 

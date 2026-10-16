@@ -71,10 +71,47 @@ func (resolver *Resolver) Provider(name string) (provider plugin_v1.Provider, er
 	return
 }
 
+// providerError aggregates the errors produced while resolving credentials
+// from a single provider. The message is built lazily so that fields mutated
+// after Resolve returns (e.g. CredentialFetchError.ServiceName, injected by
+// the proxy service) are reflected in the text. Unwrap() []error keeps typed
+// errors such as *CredentialFetchError reachable via errors.As.
+//
+// errs is sorted by message on construction (see newProviderError), so both
+// the message and the order in which errors.As finds matches are deterministic.
+type providerError struct {
+	providerName string
+	errs         []error
+}
+
+// newProviderError sorts errs by message, as they are collected from a map
+// whose iteration order is random.
+func newProviderError(providerName string, errs []error) *providerError {
+	sortErrorsByMessage(errs)
+	return &providerError{providerName: providerName, errs: errs}
+}
+
+func (e *providerError) Error() string {
+	errStrings := make([]string, len(e.errs))
+	for i, err := range e.errs {
+		errStrings[i] = err.Error()
+	}
+
+	return fmt.Sprintf(
+		"ERROR: Resolving credentials from provider '%s' failed: %v",
+		e.providerName,
+		strings.Join(errStrings, ", "),
+	)
+}
+
+func (e *providerError) Unwrap() []error {
+	return e.errs
+}
+
 func (resolver *Resolver) resolveForProvider(
 	providerID string,
 	credentials []*config_v2.Credential,
-) (plugin_v1.Provider, map[string]plugin_v1.ProviderResponse, string) {
+) (plugin_v1.Provider, map[string]plugin_v1.ProviderResponse, error) {
 	provider, err := resolver.Provider(providerID)
 	if err != nil {
 		resolver.LogFatalf("ERROR: Provider '%s' could not be used! %v", providerID, err)
@@ -87,68 +124,52 @@ func (resolver *Resolver) resolveForProvider(
 	}
 
 	// Resolves all credentials for current provider
-	var hasErrors bool
-	var providerErrStrings []string
+	var providerErrs []error
 	providerResponses, err := provider.GetValues(secretIds...)
 	if err != nil {
-		hasErrors = true
-		providerErrStrings = append(
-			providerErrStrings,
-			err.Error(),
-		)
+		providerErrs = append(providerErrs, err)
 	}
 
 	// Collect errors from provider responses
 	for _, providerResponse := range providerResponses {
 		if providerResponse.Error != nil {
-			hasErrors = true
-			providerErrStrings = append(
-				providerErrStrings,
-				providerResponse.Error.Error(),
-			)
-			continue
+			providerErrs = append(providerErrs, providerResponse.Error)
 		}
 	}
-	if hasErrors {
-		// Sort the error strings to provide deterministic output
-		sort.Strings(providerErrStrings)
-
-		errInfo := fmt.Sprintf(
-			"ERROR: Resolving credentials from provider '%s' failed: %v",
-			provider.GetName(),
-			strings.Join(providerErrStrings, ", "),
-		)
-		return nil, nil, errInfo
+	if len(providerErrs) > 0 {
+		return nil, nil, newProviderError(provider.GetName(), providerErrs)
 	}
 
-	return provider, providerResponses, ""
+	return provider, providerResponses, nil
 }
 
 // Resolve accepts n list of Providers and a list of Credentials and
 // attempts to obtain the value of each Credential from the appropriate Provider.
+//
+// Errors are combined with errors.Join rather than flattened to strings, so
+// typed errors returned by providers (e.g. *CredentialFetchError) remain
+// reachable by callers via errors.As.
 func (resolver *Resolver) Resolve(credentials []*config_v2.Credential) (map[string][]byte, error) {
 	if len(credentials) == 0 {
 		resolver.LogFatalf("ERROR! Credentials not defined in Resolve call!")
 	}
 
 	result := make(map[string][]byte)
-	errorStrings := make([]string, 0, len(credentials))
-
-	var err error
+	providerErrs := make([]error, 0, len(credentials))
 
 	// Group credentials by provider
 	credentialsByProvider := groupCredentialsByProvider(credentials)
 
 	// Resolve credentials by provider
 	for providerID, credentialsForProvider := range credentialsByProvider {
-		provider, providerResponses, errStr := resolver.resolveForProvider(
+		provider, providerResponses, err := resolver.resolveForProvider(
 			providerID,
 			credentialsForProvider,
 		)
-		if errStr != "" {
-			log.Println(errStr)
+		if err != nil {
+			log.Println(err)
 
-			errorStrings = append(errorStrings, errStr)
+			providerErrs = append(providerErrs, err)
 			continue
 		}
 
@@ -169,15 +190,18 @@ func (resolver *Resolver) Resolve(credentials []*config_v2.Credential) (map[stri
 		}
 	}
 
-	err = nil
-	if len(errorStrings) > 0 {
-		// Sort the error strings to provide deterministic output
-		sort.Strings(errorStrings)
+	// Sort by message to provide deterministic output, as map iteration order
+	// is random. The messages embed the provider name, so this orders by provider.
+	sortErrorsByMessage(providerErrs)
 
-		err = errors.New(strings.Join(errorStrings, "\n"))
-	}
+	return result, errors.Join(providerErrs...)
+}
 
-	return result, err
+// sortErrorsByMessage sorts errs in place by their Error() text.
+func sortErrorsByMessage(errs []error) {
+	sort.SliceStable(errs, func(i, j int) bool {
+		return errs[i].Error() < errs[j].Error()
+	})
 }
 
 func groupCredentialsByProvider(

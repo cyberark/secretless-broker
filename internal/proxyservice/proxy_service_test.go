@@ -12,7 +12,10 @@ import (
 	"testing"
 
 	"github.com/cyberark/secretless-broker/internal"
+	"github.com/cyberark/secretless-broker/internal/plugin"
 	v1 "github.com/cyberark/secretless-broker/internal/plugin/v1"
+	"github.com/cyberark/secretless-broker/internal/providers"
+	providererrors "github.com/cyberark/secretless-broker/internal/providers/errors"
 	v2 "github.com/cyberark/secretless-broker/pkg/secretless/config/v2"
 	logapi "github.com/cyberark/secretless-broker/pkg/secretless/log"
 	"github.com/cyberark/secretless-broker/pkg/secretless/plugin/connector"
@@ -72,11 +75,124 @@ func TestProxyServicesStop(t *testing.T) {
 func TestProxyServicesCredsRetriever(t *testing.T) {
 	mock := &mockResolver{}
 	ps := &proxyServices{resolver: mock}
-	retriever := ps.credsRetriever(nil)
+	svcCreds := []*v2.Credential{{Name: "foo", From: "literal", Get: "bar"}}
+	retriever := ps.credsRetriever(v2.Service{Name: "svc", Credentials: svcCreds})
 	creds, err := retriever()
 	assert.NoError(t, err)
 	assert.Equal(t, []byte("bar"), creds["foo"])
 	assert.True(t, mock.called, "resolver should have been called")
+	assert.Equal(t, svcCreds, mock.creds)
+}
+
+func TestCredsRetriever_ServiceName(t *testing.T) {
+	t.Run("injects service name into *CredentialFetchError", func(t *testing.T) {
+		cfe := &providererrors.CredentialFetchError{
+			Code:     providererrors.ErrRetrieveFailed,
+			Provider: "conjur",
+			Message:  "variable could not be retrieved",
+		}
+		// Use the real Resolver so the assertion on err.Error() covers the
+		// message as it is actually surfaced, not just the struct field.
+		resolver := plugin.NewResolver(
+			map[string]func(v1.ProviderOptions) (v1.Provider, error){
+				"conjur": func(v1.ProviderOptions) (v1.Provider, error) {
+					return &errProvider{name: "conjur", errs: map[string]error{"github/token": cfe}}, nil
+				},
+			},
+			nil,
+			nil,
+		)
+		ps := &proxyServices{resolver: resolver}
+		svc := v2.Service{
+			Name:        "github-api",
+			Credentials: []*v2.Credential{{Name: "token", From: "conjur", Get: "github/token"}},
+		}
+
+		_, err := ps.credsRetriever(svc)()
+
+		var got *providererrors.CredentialFetchError
+		require.True(t, errors.As(err, &got))
+		assert.Equal(t, "github-api", got.ServiceName)
+		assert.Contains(t, err.Error(), "[conjur/github-api]")
+	})
+
+	t.Run("names every failed credential from a single provider", func(t *testing.T) {
+		// A service whose username and password both come from Conjur, which
+		// rejects the host's credentials: one provider, two failures.
+		usernameErr := &providererrors.CredentialFetchError{
+			Code:     providererrors.ErrAuthFailed,
+			Provider: "conjur",
+			Message:  "cannot authenticate to Conjur for 'prod/orders-db/username'",
+		}
+		passwordErr := &providererrors.CredentialFetchError{
+			Code:     providererrors.ErrAuthFailed,
+			Provider: "conjur",
+			Message:  "cannot authenticate to Conjur for 'prod/orders-db/password'",
+		}
+		resolver := plugin.NewResolver(
+			map[string]func(v1.ProviderOptions) (v1.Provider, error){
+				"literal": providers.ProviderFactories["literal"],
+				"conjur": func(v1.ProviderOptions) (v1.Provider, error) {
+					return &errProvider{name: "conjur", errs: map[string]error{
+						"prod/orders-db/username": usernameErr,
+						"prod/orders-db/password": passwordErr,
+					}}, nil
+				},
+			},
+			nil,
+			nil,
+		)
+		ps := &proxyServices{resolver: resolver}
+		svc := v2.Service{
+			Name: "orders-db",
+			Credentials: []*v2.Credential{
+				{Name: "host", From: "literal", Get: "prod-orders.db.internal"},
+				{Name: "username", From: "conjur", Get: "prod/orders-db/username"},
+				{Name: "password", From: "conjur", Get: "prod/orders-db/password"},
+			},
+		}
+
+		_, err := ps.credsRetriever(svc)()
+
+		assert.Equal(t, "orders-db", usernameErr.ServiceName)
+		assert.Equal(t, "orders-db", passwordErr.ServiceName)
+		assert.EqualError(t, err, "ERROR: Resolving credentials from provider 'conjur' failed: "+
+			"[conjur/orders-db] auth_failed: cannot authenticate to Conjur for 'prod/orders-db/password', "+
+			"[conjur/orders-db] auth_failed: cannot authenticate to Conjur for 'prod/orders-db/username'")
+	})
+
+	t.Run("injects into every *CredentialFetchError in the tree", func(t *testing.T) {
+		first := &providererrors.CredentialFetchError{Provider: "conjur"}
+		second := &providererrors.CredentialFetchError{Provider: "keychain"}
+		ps := &proxyServices{resolver: &mockResolver{
+			err: errors.Join(first, errors.New("plain"), fmt.Errorf("wrapped: %w", second)),
+		}}
+
+		_, err := ps.credsRetriever(v2.Service{Name: "github-api"})()
+
+		require.Error(t, err)
+		assert.Equal(t, "github-api", first.ServiceName)
+		assert.Equal(t, "github-api", second.ServiceName)
+	})
+
+	t.Run("does not overwrite an existing service name", func(t *testing.T) {
+		cfe := &providererrors.CredentialFetchError{ServiceName: "already-set"}
+		ps := &proxyServices{resolver: &mockResolver{err: cfe}}
+
+		_, err := ps.credsRetriever(v2.Service{Name: "github-api"})()
+
+		require.Error(t, err)
+		assert.Equal(t, "already-set", cfe.ServiceName)
+	})
+
+	t.Run("passes through errors without *CredentialFetchError unchanged", func(t *testing.T) {
+		plainErr := errors.New("env cannot find environment variable 'X'")
+		ps := &proxyServices{resolver: &mockResolver{err: plainErr}}
+
+		_, err := ps.credsRetriever(v2.Service{Name: "github-api"})()
+
+		assert.Same(t, plainErr, err)
+	})
 }
 
 func TestHandleErrors_ExitsOnError(t *testing.T) {
@@ -250,13 +366,35 @@ func (m *mockService) Stop() error  { m.stopped = true; return m.stopErr }
 
 type mockResolver struct {
 	called bool
+	creds  []*v2.Credential
+	err    error
 }
 
-func (m *mockResolver) Resolve(_ []*v2.Credential) (map[string][]byte, error) {
+func (m *mockResolver) Resolve(creds []*v2.Credential) (map[string][]byte, error) {
 	m.called = true
+	m.creds = creds
+	if m.err != nil {
+		return map[string][]byte{}, m.err
+	}
 	return map[string][]byte{"foo": []byte("bar")}, nil
 }
 func (m *mockResolver) Provider(string) (v1.Provider, error) { return nil, nil }
+
+// errProvider fails each requested id with the error mapped to it in errs.
+type errProvider struct {
+	name string
+	errs map[string]error
+}
+
+func (p *errProvider) GetName() string { return p.name }
+
+func (p *errProvider) GetValues(ids ...string) (map[string]v1.ProviderResponse, error) {
+	responses := make(map[string]v1.ProviderResponse, len(ids))
+	for _, id := range ids {
+		responses[id] = v1.ProviderResponse{Error: p.errs[id]}
+	}
+	return responses, nil
+}
 
 type testLogger struct{}
 

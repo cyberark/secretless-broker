@@ -246,6 +246,11 @@ func (proxy *proxyService) ServeHTTP(w gohttp.ResponseWriter, r *gohttp.Request)
 	if err != nil {
 		var cfe *providererrors.CredentialFetchError
 		if errors.As(err, &cfe) {
+			if cfe == nil {
+				// A typed-nil error panics in Error(), which would drop the connection.
+				gohttp.Error(w, "credential fetch failed", 500)
+				return
+			}
 			proxy.writeCredentialFetchError(w, cfe)
 			return
 		}
@@ -289,10 +294,10 @@ func (proxy *proxyService) validateProxyServerRules(
 // credentialFetchErrorBody pins the JSON contract returned to callers, so
 // fields added to CredentialFetchError later are not exposed by accident.
 type credentialFetchErrorBody struct {
-	Provider    string
-	ServiceName string
-	Code        providererrors.CredentialFetchCode
-	Message     string
+	Provider    string                             `json:"provider"`
+	ServiceName string                             `json:"serviceName"`
+	Code        providererrors.CredentialFetchCode `json:"code"`
+	Message     string                             `json:"message"`
 }
 
 func credentialFetchStatus(code providererrors.CredentialFetchCode) int {

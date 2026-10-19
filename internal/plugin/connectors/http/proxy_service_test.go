@@ -413,9 +413,10 @@ func TestCredentialFetchStatus(t *testing.T) {
 	}
 }
 
-// TestCredentialFetchError_HTTPResponse is CT-17: a CredentialFetchError from
-// credential retrieval reaches the client as a non-200 JSON response carrying
-// Provider, ServiceName, Code and Message, and the request is never forwarded.
+// TestCredentialFetchError_HTTPResponse is the connector-level part of CT-17
+// (end to end in proxyservice): a CredentialFetchError from credential
+// retrieval reaches the client as a non-200 JSON response carrying provider,
+// serviceName, code and message, and the request is never forwarded.
 func TestCredentialFetchError_HTTPResponse(t *testing.T) {
 	cases := []struct {
 		code       providererrors.CredentialFetchCode
@@ -436,15 +437,14 @@ func TestCredentialFetchError_HTTPResponse(t *testing.T) {
 
 			resp, body := p.get(t)
 
-			assert.NotEqual(t, 200, resp.StatusCode)
 			assert.Equal(t, tc.wantStatus, resp.StatusCode)
 			assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
 			assert.Equal(t, "nosniff", resp.Header.Get("X-Content-Type-Options"))
 			assert.Equal(t, map[string]string{
-				"Provider":    cfe.Provider,
-				"ServiceName": cfe.ServiceName,
-				"Code":        string(cfe.Code),
-				"Message":     cfe.Message,
+				"provider":    cfe.Provider,
+				"serviceName": cfe.ServiceName,
+				"code":        string(cfe.Code),
+				"message":     cfe.Message,
 			}, decodeCredentialFetchErrorBody(t, body))
 			assert.False(t, p.connector.called.Load(), "connector must not run without credentials")
 			assert.False(t, p.upstreamHit.Load(), "request must not be forwarded upstream")
@@ -485,7 +485,35 @@ func TestCredentialFetchError_WrappedShapes(t *testing.T) {
 
 			assert.Equal(t, tc.wantStatus, resp.StatusCode)
 			assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
-			assert.Equal(t, tc.wantServiceName, decodeCredentialFetchErrorBody(t, body)["ServiceName"])
+			assert.Equal(t, tc.wantServiceName, decodeCredentialFetchErrorBody(t, body)["serviceName"])
+		})
+	}
+}
+
+// TestCredentialFetchError_TypedNil guards against a nil *CredentialFetchError
+// stored in an error interface, which errors.As still matches.
+func TestCredentialFetchError_TypedNil(t *testing.T) {
+	var nilCFE *providererrors.CredentialFetchError
+
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{"bare", nilCFE},
+		{"errors.Join", errors.Join(errors.New("other failure"), nilCFE)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := startCredentialFailureProxy(t, func() (map[string][]byte, error) {
+				return nil, tc.err
+			})
+
+			resp, body := p.get(t)
+
+			assert.Equal(t, 500, resp.StatusCode)
+			assert.Equal(t, "credential fetch failed\n", string(body))
+			assert.False(t, p.connector.called.Load())
+			assert.False(t, p.upstreamHit.Load())
 		})
 	}
 }
@@ -523,7 +551,7 @@ func TestCredentialFetchError_RepeatedRequests_NoReset(t *testing.T) {
 		resp, body := p.get(t)
 
 		assert.Equal(t, 502, resp.StatusCode, "request %d", i)
-		assert.Equal(t, string(cfe.Code), decodeCredentialFetchErrorBody(t, body)["Code"], "request %d", i)
+		assert.Equal(t, string(cfe.Code), decodeCredentialFetchErrorBody(t, body)["code"], "request %d", i)
 	}
 }
 

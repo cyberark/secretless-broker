@@ -17,12 +17,19 @@ package keychain
 import "C"
 
 import (
-	"fmt"
 	"unsafe"
 )
 
 // NULL is just an int representation of C NULL
 const NULL = 0
+
+// A nifty compile-time guard: the darwin build fails unless errSecItemNotFound, which
+// fetch_error.go hardcodes so the error mapping builds and is tested on every
+// platform, equals the value in Security.framework. A mismatch would quietly
+// report missing items as ErrRetrieveFailed instead of ErrCredentialMissing.
+// It works because indexing a one-element array with a constant only compiles
+// when the index is exactly 0.
+var _ = [1]struct{}{}[errSecItemNotFound-C.errSecItemNotFound]
 
 func release(ref C.CFTypeRef) {
 	C.CFRelease(ref)
@@ -67,18 +74,7 @@ func GetGenericPassword(service string, account string) ([]byte, error) {
 	var resultsRef C.CFTypeRef
 	errCode := C.SecItemCopyMatching(queryCf, &resultsRef)
 	if errCode != 0 {
-		errorMessageCf := C.SecCopyErrorMessageString(errCode, nil)
-		defer release(C.CFTypeRef(errorMessageCf))
-		// Whether or not this function returns a valid pointer or NULL depends on many factors, ...
-		errorMessageC := C.CFStringGetCStringPtr(errorMessageCf, C.kCFStringEncodingUTF8)
-		var message string
-		if errorMessageC != nil {
-			message = C.GoString(errorMessageC)
-		} else {
-			C.CFShow(C.CFTypeRef(errorMessageCf))
-			message = fmt.Sprintf("An unknown error occurred : %d", int(errCode))
-		}
-		return nil, fmt.Errorf(message)
+		return nil, newFetchError(service, account, int(errCode))
 	}
 
 	defer release(C.CFTypeRef(resultsRef))

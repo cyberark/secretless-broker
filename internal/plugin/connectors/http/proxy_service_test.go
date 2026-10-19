@@ -1,18 +1,24 @@
 package http
 
 import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"net"
 	gohttp "net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"regexp"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/cyberark/secretless-broker/internal/log"
+	providererrors "github.com/cyberark/secretless-broker/internal/providers/errors"
 	configv2 "github.com/cyberark/secretless-broker/pkg/secretless/config/v2"
 	"github.com/cyberark/secretless-broker/pkg/secretless/plugin/connector"
 	httpconnector "github.com/cyberark/secretless-broker/pkg/secretless/plugin/connector/http"
@@ -290,6 +296,280 @@ func TestWithoutUpstreamURL_AttackerReceivesCredentials(t *testing.T) {
 	defer resp.Body.Close()
 
 	assert.Equal(t, "Basic secret-credential", attackerReceivedAuth)
+}
+
+// =============================================================================
+// CredentialFetchError response tests
+// =============================================================================
+
+// recordingConnector records whether Connect was reached.
+type recordingConnector struct{ called atomic.Bool }
+
+func (c *recordingConnector) Connect(_ *gohttp.Request, _ connector.CredentialValuesByID) error {
+	c.called.Store(true)
+	return nil
+}
+
+type credentialFailureProxy struct {
+	client      *gohttp.Client
+	targetURL   string
+	upstreamHit *atomic.Bool
+	connector   *recordingConnector
+}
+
+func startCredentialFailureProxy(
+	t *testing.T,
+	retrieve func() (map[string][]byte, error),
+) *credentialFailureProxy {
+	t.Helper()
+
+	p := &credentialFailureProxy{
+		upstreamHit: &atomic.Bool{},
+		connector:   &recordingConnector{},
+	}
+
+	upstream := httptest.NewServer(gohttp.HandlerFunc(func(w gohttp.ResponseWriter, _ *gohttp.Request) {
+		p.upstreamHit.Store(true)
+		w.WriteHeader(200)
+	}))
+	t.Cleanup(upstream.Close)
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	svc, err := NewProxyService(
+		[]Subservice{
+			{
+				ConnectorID:              "fake",
+				Connector:                p.connector,
+				RetrieveCredentials:      retrieve,
+				AuthenticateURLsMatching: []*regexp.Regexp{regexp.MustCompile(".*")},
+			},
+		},
+		listener,
+		log.New(false),
+	)
+	require.NoError(t, err)
+	require.NoError(t, svc.Start())
+	t.Cleanup(func() { _ = svc.Stop() })
+
+	proxyURL, err := url.Parse("http://" + listener.Addr().String())
+	require.NoError(t, err)
+	transport := &gohttp.Transport{Proxy: gohttp.ProxyURL(proxyURL)}
+	t.Cleanup(transport.CloseIdleConnections)
+
+	p.client = &gohttp.Client{Transport: transport}
+	p.targetURL = upstream.URL + "/resource"
+	return p
+}
+
+// get fails the test on any transport error, which is how a TCP reset
+// ("connection reset by peer") would surface to the caller.
+func (p *credentialFailureProxy) get(t *testing.T) (*gohttp.Response, []byte) {
+	t.Helper()
+
+	resp, err := p.client.Get(p.targetURL)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	return resp, body
+}
+
+func decodeCredentialFetchErrorBody(t *testing.T, body []byte) map[string]string {
+	t.Helper()
+
+	var got map[string]string
+	require.NoError(t, json.Unmarshal(body, &got), "body must be a JSON object: %q", body)
+	return got
+}
+
+func newTestCredentialFetchError(code providererrors.CredentialFetchCode) *providererrors.CredentialFetchError {
+	return &providererrors.CredentialFetchError{
+		Code:        code,
+		Provider:    "conjur",
+		ServiceName: "github-api",
+		Message:     "Conjur is unreachable — check your VPN and the appliance URL in .conjurrc",
+	}
+}
+
+func TestCredentialFetchStatus(t *testing.T) {
+	cases := []struct {
+		code providererrors.CredentialFetchCode
+		want int
+	}{
+		{providererrors.ErrRetrieveFailed, 502},
+		{providererrors.ErrAuthFailed, 502},
+		{providererrors.ErrCredentialMissing, 404},
+		{providererrors.ErrConfigInvalid, 503},
+		{providererrors.CredentialFetchCode("not_a_declared_code"), 500},
+		{providererrors.CredentialFetchCode(""), 500},
+	}
+	for _, tc := range cases {
+		t.Run(string(tc.code), func(t *testing.T) {
+			assert.Equal(t, tc.want, credentialFetchStatus(tc.code))
+		})
+	}
+}
+
+// TestCredentialFetchError_HTTPResponse is the connector-level part of CT-17
+// (end to end in proxyservice): a CredentialFetchError from credential
+// retrieval reaches the client as a non-200 JSON response carrying provider,
+// serviceName, code and message, and the request is never forwarded.
+func TestCredentialFetchError_HTTPResponse(t *testing.T) {
+	cases := []struct {
+		code       providererrors.CredentialFetchCode
+		wantStatus int
+	}{
+		{providererrors.ErrRetrieveFailed, 502},
+		{providererrors.ErrAuthFailed, 502},
+		{providererrors.ErrCredentialMissing, 404},
+		{providererrors.ErrConfigInvalid, 503},
+		{providererrors.CredentialFetchCode("not_a_declared_code"), 500},
+	}
+	for _, tc := range cases {
+		t.Run(string(tc.code), func(t *testing.T) {
+			cfe := newTestCredentialFetchError(tc.code)
+			p := startCredentialFailureProxy(t, func() (map[string][]byte, error) {
+				return nil, cfe
+			})
+
+			resp, body := p.get(t)
+
+			assert.Equal(t, tc.wantStatus, resp.StatusCode)
+			assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
+			assert.Equal(t, "nosniff", resp.Header.Get("X-Content-Type-Options"))
+			assert.Equal(t, map[string]string{
+				"provider":    cfe.Provider,
+				"serviceName": cfe.ServiceName,
+				"code":        string(cfe.Code),
+				"message":     cfe.Message,
+			}, decodeCredentialFetchErrorBody(t, body))
+			assert.False(t, p.connector.called.Load(), "connector must not run without credentials")
+			assert.False(t, p.upstreamHit.Load(), "request must not be forwarded upstream")
+		})
+	}
+}
+
+// TestCredentialFetchError_WrappedShapes covers the error shapes the Resolver
+// can produce once it preserves typed errors (CNJR-15652).
+func TestCredentialFetchError_WrappedShapes(t *testing.T) {
+	cfe := newTestCredentialFetchError(providererrors.ErrRetrieveFailed)
+	other := newTestCredentialFetchError(providererrors.ErrConfigInvalid)
+	other.ServiceName = "other-service"
+
+	cases := []struct {
+		name            string
+		err             error
+		wantStatus      int
+		wantServiceName string
+	}{
+		{"bare", cfe, 502, cfe.ServiceName},
+		{"fmt.Errorf %w", fmt.Errorf("resolving credentials: %w", cfe), 502, cfe.ServiceName},
+		{
+			"errors.Join with untyped error",
+			errors.Join(errors.New("ERROR: Resolving credentials from provider 'env' failed"), cfe),
+			502,
+			cfe.ServiceName,
+		},
+		{"errors.Join of two typed errors uses the first", errors.Join(cfe, other), 502, cfe.ServiceName},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := startCredentialFailureProxy(t, func() (map[string][]byte, error) {
+				return nil, tc.err
+			})
+
+			resp, body := p.get(t)
+
+			assert.Equal(t, tc.wantStatus, resp.StatusCode)
+			assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
+			assert.Equal(t, tc.wantServiceName, decodeCredentialFetchErrorBody(t, body)["serviceName"])
+		})
+	}
+}
+
+// TestCredentialFetchError_TypedNil guards against a nil *CredentialFetchError
+// stored in an error interface, which errors.As still matches.
+func TestCredentialFetchError_TypedNil(t *testing.T) {
+	var nilCFE *providererrors.CredentialFetchError
+
+	cases := []struct {
+		name string
+		err  error
+	}{
+		{"bare", nilCFE},
+		{"errors.Join", errors.Join(errors.New("other failure"), nilCFE)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := startCredentialFailureProxy(t, func() (map[string][]byte, error) {
+				return nil, tc.err
+			})
+
+			resp, body := p.get(t)
+
+			assert.Equal(t, 500, resp.StatusCode)
+			assert.Equal(t, "credential fetch failed\n", string(body))
+			assert.False(t, p.connector.called.Load())
+			assert.False(t, p.upstreamHit.Load())
+		})
+	}
+}
+
+// TestCredentialFetchError_NoCredentialLeak covers the Resolver returning
+// partially resolved credentials alongside the error.
+func TestCredentialFetchError_NoCredentialLeak(t *testing.T) {
+	const secretValue = "s3cr3t-value"
+	resolved := []byte(secretValue)
+
+	p := startCredentialFailureProxy(t, func() (map[string][]byte, error) {
+		return map[string][]byte{"token": resolved}, newTestCredentialFetchError(providererrors.ErrAuthFailed)
+	})
+
+	resp, body := p.get(t)
+
+	assert.Equal(t, 502, resp.StatusCode)
+	assert.NotContains(t, string(body), secretValue)
+	for name, values := range resp.Header {
+		for _, v := range values {
+			assert.NotContains(t, v, secretValue, "header %q", name)
+		}
+	}
+	assert.Equal(t, make([]byte, len(secretValue)), resolved, "partial credentials must be zeroized")
+	assert.False(t, p.upstreamHit.Load())
+}
+
+func TestCredentialFetchError_RepeatedRequests_NoReset(t *testing.T) {
+	cfe := newTestCredentialFetchError(providererrors.ErrRetrieveFailed)
+	p := startCredentialFailureProxy(t, func() (map[string][]byte, error) {
+		return nil, cfe
+	})
+
+	for i := 0; i < 2; i++ {
+		resp, body := p.get(t)
+
+		assert.Equal(t, 502, resp.StatusCode, "request %d", i)
+		assert.Equal(t, string(cfe.Code), decodeCredentialFetchErrorBody(t, body)["code"], "request %d", i)
+	}
+}
+
+// TestNonCredentialFetchError_Unchanged guards backward compatibility for
+// providers that do not return CredentialFetchError.
+func TestNonCredentialFetchError_Unchanged(t *testing.T) {
+	err := errors.New("ERROR: Resolving credentials from provider 'env' failed: env cannot find environment variable 'TOKEN'")
+	p := startCredentialFailureProxy(t, func() (map[string][]byte, error) {
+		return nil, err
+	})
+
+	resp, body := p.get(t)
+
+	assert.Equal(t, 500, resp.StatusCode)
+	assert.Equal(t, "text/plain; charset=utf-8", resp.Header.Get("Content-Type"))
+	assert.Equal(t, err.Error()+"\n", string(body))
+	assert.False(t, p.connector.called.Load())
+	assert.False(t, p.upstreamHit.Load())
 }
 
 // =============================================================================

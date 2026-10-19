@@ -1,15 +1,21 @@
 package proxyservice
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/cyberark/secretless-broker/internal"
@@ -245,6 +251,108 @@ func TestCredsRetriever_ServiceName(t *testing.T) {
 
 		assert.Same(t, plainErr, err)
 	})
+}
+
+// TestCT17_CredentialFetchErrorThroughListener covers CT-17 end to end: a mock
+// provider's CredentialFetchError passes through the real Resolver,
+// credsRetriever and HTTP connector, and the client behind the listener gets a
+// structured JSON error naming the subservice its request matched.
+func TestCT17_CredentialFetchErrorThroughListener(t *testing.T) {
+	var upstreamHit atomic.Bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstreamHit.Store(true)
+		w.WriteHeader(200)
+	}))
+	defer upstream.Close()
+
+	const (
+		githubMessage = "Conjur is unreachable — check your VPN and the appliance URL in .conjurrc"
+		gitlabMessage = "variable 'gitlab/token' not found — check the variable path in secretless.yml"
+	)
+	provider := &errProvider{name: "conjur", errs: map[string]error{
+		"github/token": &providererrors.CredentialFetchError{
+			Code: providererrors.ErrRetrieveFailed, Provider: "conjur", Message: githubMessage,
+		},
+		"gitlab/token": &providererrors.CredentialFetchError{
+			Code: providererrors.ErrCredentialMissing, Provider: "conjur", Message: gitlabMessage,
+		},
+	}}
+	httpPlugin := &recordingHTTPPlugin{}
+	ps := &proxyServices{
+		logger: &testLogger{},
+		resolver: plugin.NewResolver(
+			map[string]func(v1.ProviderOptions) (v1.Provider, error){
+				"conjur": func(v1.ProviderOptions) (v1.Provider, error) { return provider, nil },
+			},
+			nil,
+			nil,
+		),
+	}
+
+	subservice := func(name, path string) v2.Service {
+		return v2.Service{
+			Name:        name,
+			Connector:   "recording",
+			Credentials: []*v2.Credential{{Name: "token", From: "conjur", Get: path + "/token"}},
+			ConnectorConfig: []byte(fmt.Sprintf(
+				"authenticateURLsMatching:\n  - '^%s/%s/'\n", regexp.QuoteMeta(upstream.URL), path,
+			)),
+		}
+	}
+	addr := freeLocalAddr(t)
+	svc, err := ps.createHTTPService(
+		v2.HTTPServiceConfig{
+			SharedListenOn: v2.NetworkAddress("tcp://" + addr),
+			SubserviceConfigs: []v2.Service{
+				subservice("github-api", "github"),
+				subservice("gitlab-api", "gitlab"),
+			},
+		},
+		map[string]httpplugin.Plugin{"recording": httpPlugin},
+	)
+	require.NoError(t, err)
+	require.NoError(t, svc.Start())
+	t.Cleanup(func() { _ = svc.Stop() })
+
+	proxyURL, err := url.Parse("http://" + addr)
+	require.NoError(t, err)
+	transport := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
+	t.Cleanup(transport.CloseIdleConnections)
+	client := &http.Client{Transport: transport}
+
+	cases := []struct {
+		path        string
+		wantService string
+		wantStatus  int
+		wantCode    providererrors.CredentialFetchCode
+		wantMessage string
+	}{
+		{"github", "github-api", 502, providererrors.ErrRetrieveFailed, githubMessage},
+		{"gitlab", "gitlab-api", 404, providererrors.ErrCredentialMissing, gitlabMessage},
+	}
+	for _, tc := range cases {
+		t.Run(tc.wantService, func(t *testing.T) {
+			resp, err := client.Get(upstream.URL + "/" + tc.path + "/resource")
+			require.NoError(t, err, "a transport error is the silent TCP reset CT-17 forbids")
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+
+			assert.Equal(t, tc.wantStatus, resp.StatusCode)
+			assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
+			var got map[string]string
+			require.NoError(t, json.Unmarshal(body, &got), "body must be a JSON object: %q", body)
+			assert.Equal(t, map[string]string{
+				"provider":    "conjur",
+				"serviceName": tc.wantService,
+				"code":        string(tc.wantCode),
+				"message":     tc.wantMessage,
+			}, got)
+		})
+	}
+
+	assert.False(t, httpPlugin.connected.Load(), "connector must not run without credentials")
+	assert.False(t, upstreamHit.Load(), "request must not be forwarded upstream")
 }
 
 func TestHandleErrors_ExitsOnError(t *testing.T) {
@@ -503,6 +611,26 @@ type capturingLogger struct {
 func (l *capturingLogger) CopyWith(name string, debug bool) logapi.Logger { return l }
 func (l *capturingLogger) Warnf(format string, args ...interface{}) {
 	l.warnings = append(l.warnings, fmt.Sprintf(format, args...))
+}
+
+// recordingHTTPPlugin builds a connector that records whether Connect was reached.
+type recordingHTTPPlugin struct{ connected atomic.Bool }
+
+func (p *recordingHTTPPlugin) NewConnector(_ connector.Resources) httpplugin.Connector { return p }
+
+func (p *recordingHTTPPlugin) Connect(_ *http.Request, _ connector.CredentialValuesByID) error {
+	p.connected.Store(true)
+	return nil
+}
+
+// freeLocalAddr returns a loopback address for services that open their own listener.
+func freeLocalAddr(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := l.Addr().String()
+	require.NoError(t, l.Close())
+	return addr
 }
 
 type httpPluginParseFail struct{}

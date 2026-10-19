@@ -3,6 +3,8 @@ package http
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -15,6 +17,7 @@ import (
 	validation "github.com/go-ozzo/ozzo-validation"
 
 	"github.com/cyberark/secretless-broker/internal"
+	providererrors "github.com/cyberark/secretless-broker/internal/providers/errors"
 	"github.com/cyberark/secretless-broker/pkg/secretless/log"
 )
 
@@ -241,6 +244,16 @@ func (proxy *proxyService) ServeHTTP(w gohttp.ResponseWriter, r *gohttp.Request)
 	defer internal.ZeroizeCredentials(creds)
 
 	if err != nil {
+		var cfe *providererrors.CredentialFetchError
+		if errors.As(err, &cfe) {
+			if cfe == nil {
+				// A typed-nil error panics in Error(), which would drop the connection.
+				gohttp.Error(w, "credential fetch failed", 500)
+				return
+			}
+			proxy.writeCredentialFetchError(w, cfe)
+			return
+		}
 		gohttp.Error(w, err.Error(), 500)
 		return
 	}
@@ -276,6 +289,48 @@ func (proxy *proxyService) validateProxyServerRules(
 	}
 
 	return true
+}
+
+// credentialFetchErrorBody pins the JSON contract returned to callers, so
+// fields added to CredentialFetchError later are not exposed by accident.
+type credentialFetchErrorBody struct {
+	Provider    string                             `json:"provider"`
+	ServiceName string                             `json:"serviceName"`
+	Code        providererrors.CredentialFetchCode `json:"code"`
+	Message     string                             `json:"message"`
+}
+
+func credentialFetchStatus(code providererrors.CredentialFetchCode) int {
+	switch code {
+	case providererrors.ErrRetrieveFailed, providererrors.ErrAuthFailed:
+		return gohttp.StatusBadGateway
+	case providererrors.ErrCredentialMissing:
+		return gohttp.StatusNotFound
+	case providererrors.ErrConfigInvalid:
+		return gohttp.StatusServiceUnavailable
+	default:
+		return gohttp.StatusInternalServerError
+	}
+}
+
+// writeCredentialFetchError replies with a structured error so the caller can
+// diagnose the failure without access to broker logs.
+func (proxy *proxyService) writeCredentialFetchError(
+	w gohttp.ResponseWriter, cfe *providererrors.CredentialFetchError,
+) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(credentialFetchStatus(cfe.Code))
+
+	err := json.NewEncoder(w).Encode(credentialFetchErrorBody{
+		Provider:    cfe.Provider,
+		ServiceName: cfe.ServiceName,
+		Code:        cfe.Code,
+		Message:     cfe.Message,
+	})
+	if err != nil {
+		proxy.logger.Debugf("Can't write credential fetch error response: %s\n", err)
+	}
 }
 
 // handleRequest sends the request to the target service and writes the response

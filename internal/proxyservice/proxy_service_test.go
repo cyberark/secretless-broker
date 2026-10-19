@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/cyberark/secretless-broker/internal"
@@ -154,11 +155,49 @@ func TestCredsRetriever_ServiceName(t *testing.T) {
 
 		_, err := ps.credsRetriever(svc)()
 
-		assert.Equal(t, "orders-db", usernameErr.ServiceName)
-		assert.Equal(t, "orders-db", passwordErr.ServiceName)
+		// The Resolver copies provider errors, so the originals stay untouched.
+		assert.Empty(t, usernameErr.ServiceName)
+		assert.Empty(t, passwordErr.ServiceName)
 		assert.EqualError(t, err, "ERROR: Resolving credentials from provider 'conjur' failed: "+
 			"[conjur/orders-db] auth_failed: cannot authenticate to Conjur for 'prod/orders-db/password', "+
 			"[conjur/orders-db] auth_failed: cannot authenticate to Conjur for 'prod/orders-db/username'")
+	})
+
+	t.Run("names the right service when a provider shares one error instance", func(t *testing.T) {
+		// One cached provider serves both services and returns the same
+		// instance every time (e.g. a stored init error). Run with -race.
+		shared := &providererrors.CredentialFetchError{
+			Code: providererrors.ErrAuthFailed, Provider: "conjur", Message: "auth failed",
+		}
+		resolver := plugin.NewResolver(
+			map[string]func(v1.ProviderOptions) (v1.Provider, error){
+				"conjur": func(v1.ProviderOptions) (v1.Provider, error) {
+					return &errProvider{name: "conjur", errs: map[string]error{"token": shared}}, nil
+				},
+			},
+			nil,
+			nil,
+		)
+		ps := &proxyServices{resolver: resolver}
+		creds := []*v2.Credential{{Name: "token", From: "conjur", Get: "token"}}
+		serviceNames := []string{"service-a", "service-b"}
+
+		errs := make([]error, 2*len(serviceNames))
+		var wg sync.WaitGroup
+		for i := range errs {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				svc := v2.Service{Name: serviceNames[i%len(serviceNames)], Credentials: creds}
+				_, errs[i] = ps.credsRetriever(svc)()
+			}(i)
+		}
+		wg.Wait()
+
+		for i, err := range errs {
+			assert.Contains(t, err.Error(), "[conjur/"+serviceNames[i%len(serviceNames)]+"]")
+		}
+		assert.Empty(t, shared.ServiceName)
 	})
 
 	t.Run("injects into every *CredentialFetchError in the tree", func(t *testing.T) {

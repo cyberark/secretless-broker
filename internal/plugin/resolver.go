@@ -148,9 +148,18 @@ func (resolver *Resolver) resolveForProvider(
 // which compares non-nil as an error but panics on Error(). It typically comes
 // from a provider helper that returns *CredentialFetchError and `return nil` on
 // success, so it is treated as no error.
+//
+// Any other *CredentialFetchError is copied, so each Resolve call owns its
+// errors. Providers are cached and shared across services and connections,
+// and proxyservice.credsRetriever sets ServiceName in place: a shared
+// instance would race and carry one service's name into another.
 func normalizeProviderError(err error) error {
-	if cfe, ok := err.(*providererrors.CredentialFetchError); ok && cfe == nil {
-		return nil
+	if cfe, ok := err.(*providererrors.CredentialFetchError); ok {
+		if cfe == nil {
+			return nil
+		}
+		cfeCopy := *cfe
+		return &cfeCopy
 	}
 	return err
 }

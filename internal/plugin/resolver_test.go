@@ -211,7 +211,8 @@ func TestResolver_CredentialFetchError(t *testing.T) {
 		assert.Empty(t, values)
 		var got *providererrors.CredentialFetchError
 		require.True(t, errors.As(err, &got), "errors.As should locate *CredentialFetchError")
-		assert.Same(t, cfe, got)
+		assert.NotSame(t, cfe, got, "the Resolver should return a copy")
+		assert.Equal(t, *cfe, *got)
 		assert.Equal(t, providererrors.ErrRetrieveFailed, got.Code)
 		assert.Equal(t, "conjur", got.Provider)
 		assert.Contains(t, err.Error(),
@@ -237,8 +238,9 @@ func TestResolver_CredentialFetchError(t *testing.T) {
 		})
 
 		require.Error(t, err)
-		assert.ErrorIs(t, err, conjurErr)
-		assert.ErrorIs(t, err, keychainErr)
+		assert.ElementsMatch(t,
+			[]providererrors.CredentialFetchError{*conjurErr, *keychainErr},
+			credentialFetchErrors(err))
 	})
 
 	t.Run("message is deterministic regardless of map iteration order", func(t *testing.T) {
@@ -281,7 +283,7 @@ func TestResolver_CredentialFetchError(t *testing.T) {
 			_, err := resolver.Resolve(credentials)
 			var got *providererrors.CredentialFetchError
 			require.True(t, errors.As(err, &got))
-			assert.Same(t, authErr, got)
+			assert.Equal(t, *authErr, *got)
 		}
 	})
 
@@ -326,4 +328,47 @@ func TestResolver_CredentialFetchError(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("returns a fresh copy of a shared *CredentialFetchError", func(t *testing.T) {
+		// Providers are cached across services, and a provider may return the
+		// same instance on every call (e.g. a stored init error).
+		shared := &providererrors.CredentialFetchError{
+			Code: providererrors.ErrAuthFailed, Provider: "conjur", Message: "auth failed",
+		}
+		resolver := newFakeResolver(&fakeProvider{
+			name:     "conjur",
+			response: plugin_v1.ProviderResponse{Error: shared},
+		})
+		credentials := []*config_v2.Credential{{Name: "a", From: "conjur", Get: "a"}}
+
+		_, err1 := resolver.Resolve(credentials)
+		_, err2 := resolver.Resolve(credentials)
+
+		var got1, got2 *providererrors.CredentialFetchError
+		require.True(t, errors.As(err1, &got1))
+		require.True(t, errors.As(err2, &got2))
+		assert.NotSame(t, shared, got1)
+		assert.NotSame(t, got1, got2)
+		got1.ServiceName = "service-a"
+		assert.Empty(t, shared.ServiceName)
+		assert.Empty(t, got2.ServiceName)
+	})
+}
+
+// credentialFetchErrors returns, by value, every *CredentialFetchError in
+// err's tree.
+func credentialFetchErrors(err error) []providererrors.CredentialFetchError {
+	switch e := err.(type) {
+	case *providererrors.CredentialFetchError:
+		return []providererrors.CredentialFetchError{*e}
+	case interface{ Unwrap() []error }:
+		var all []providererrors.CredentialFetchError
+		for _, inner := range e.Unwrap() {
+			all = append(all, credentialFetchErrors(inner)...)
+		}
+		return all
+	case interface{ Unwrap() error }:
+		return credentialFetchErrors(e.Unwrap())
+	}
+	return nil
 }

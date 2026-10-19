@@ -40,10 +40,10 @@ const (
 // proxyservice.credsRetriever after Resolve() returns, by walking the error
 // tree and setting it on every *CredentialFetchError that has none.
 //
-// Because ServiceName is set in place, providers must return a new
-// *CredentialFetchError on every GetValues call and must never cache or share
-// one. A shared instance would be a data race across concurrent connections,
-// and would carry the first service's name into every other service.
+// ServiceName is set in place, so the Resolver copies each
+// *CredentialFetchError a provider returns. A provider may therefore cache and
+// return the same instance. It must return the error unwrapped (not via
+// fmt.Errorf("%w")), since the Resolver cannot copy a wrapped one.
 type CredentialFetchError struct {
 	// Code is a machine-readable failure class.
 	Code CredentialFetchCode

@@ -372,7 +372,7 @@ func injectServiceName(err error, serviceName string) {
 	switch e := err.(type) {
 	case nil:
 	case *providererrors.CredentialFetchError:
-		if e.ServiceName == "" {
+		if e != nil && e.ServiceName == "" {
 			e.ServiceName = serviceName
 		}
 	case interface{ Unwrap() []error }:

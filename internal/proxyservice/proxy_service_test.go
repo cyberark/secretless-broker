@@ -185,6 +185,19 @@ func TestCredsRetriever_ServiceName(t *testing.T) {
 		assert.Equal(t, "already-set", cfe.ServiceName)
 	})
 
+	t.Run("skips a typed-nil *CredentialFetchError", func(t *testing.T) {
+		var typedNil *providererrors.CredentialFetchError
+		named := &providererrors.CredentialFetchError{Provider: "conjur"}
+		ps := &proxyServices{resolver: &mockResolver{
+			err: errors.Join(typedNil, named),
+		}}
+
+		require.NotPanics(t, func() {
+			_, _ = ps.credsRetriever(v2.Service{Name: "github-api"})()
+		})
+		assert.Equal(t, "github-api", named.ServiceName)
+	})
+
 	t.Run("passes through errors without *CredentialFetchError unchanged", func(t *testing.T) {
 		plainErr := errors.New("env cannot find environment variable 'X'")
 		ps := &proxyServices{resolver: &mockResolver{err: plainErr}}

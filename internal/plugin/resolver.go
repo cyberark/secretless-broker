@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	plugin_v1 "github.com/cyberark/secretless-broker/internal/plugin/v1"
+	providererrors "github.com/cyberark/secretless-broker/internal/providers/errors"
 	config_v2 "github.com/cyberark/secretless-broker/pkg/secretless/config/v2"
 )
 
@@ -126,14 +127,14 @@ func (resolver *Resolver) resolveForProvider(
 	// Resolves all credentials for current provider
 	var providerErrs []error
 	providerResponses, err := provider.GetValues(secretIds...)
-	if err != nil {
+	if err = normalizeProviderError(err); err != nil {
 		providerErrs = append(providerErrs, err)
 	}
 
 	// Collect errors from provider responses
 	for _, providerResponse := range providerResponses {
-		if providerResponse.Error != nil {
-			providerErrs = append(providerErrs, providerResponse.Error)
+		if err := normalizeProviderError(providerResponse.Error); err != nil {
+			providerErrs = append(providerErrs, err)
 		}
 	}
 	if len(providerErrs) > 0 {
@@ -141,6 +142,17 @@ func (resolver *Resolver) resolveForProvider(
 	}
 
 	return provider, providerResponses, nil
+}
+
+// normalizeProviderError returns nil for a typed-nil *CredentialFetchError,
+// which compares non-nil as an error but panics on Error(). It typically comes
+// from a provider helper that returns *CredentialFetchError and `return nil` on
+// success, so it is treated as no error.
+func normalizeProviderError(err error) error {
+	if cfe, ok := err.(*providererrors.CredentialFetchError); ok && cfe == nil {
+		return nil
+	}
+	return err
 }
 
 // Resolve accepts n list of Providers and a list of Credentials and

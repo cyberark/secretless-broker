@@ -157,11 +157,13 @@ func TestResolverConcurrentProvider(t *testing.T) {
 }
 
 // fakeProvider returns a canned ProviderResponse for every requested id, or
-// fails the id with the error mapped to it in errs, if any.
+// fails the id with the error mapped to it in errs, if any. GetValues itself
+// returns getValuesErr.
 type fakeProvider struct {
-	name     string
-	response plugin_v1.ProviderResponse
-	errs     map[string]error
+	name         string
+	response     plugin_v1.ProviderResponse
+	errs         map[string]error
+	getValuesErr error
 }
 
 func (p *fakeProvider) GetName() string { return p.name }
@@ -175,7 +177,7 @@ func (p *fakeProvider) GetValues(ids ...string) (map[string]plugin_v1.ProviderRe
 		}
 		responses[id] = p.response
 	}
-	return responses, nil
+	return responses, p.getValuesErr
 }
 
 func newFakeResolver(providerList ...*fakeProvider) plugin_v1.Resolver {
@@ -280,6 +282,48 @@ func TestResolver_CredentialFetchError(t *testing.T) {
 			var got *providererrors.CredentialFetchError
 			require.True(t, errors.As(err, &got))
 			assert.Same(t, authErr, got)
+		}
+	})
+
+	t.Run("treats a typed-nil *CredentialFetchError as no error", func(t *testing.T) {
+		// A provider helper that returns *CredentialFetchError and `return nil`
+		// on success yields a non-nil error interface holding a nil pointer.
+		// Calling Error() on it panics, so the Resolver must drop it.
+		var typedNil *providererrors.CredentialFetchError
+		credentials := []*config_v2.Credential{
+			{Name: "a", From: "conjur", Get: "a"},
+			{Name: "b", From: "conjur", Get: "b"},
+		}
+
+		for name, provider := range map[string]*fakeProvider{
+			"single response": {
+				name:     "conjur",
+				response: plugin_v1.ProviderResponse{Value: []byte("ok")},
+				errs:     map[string]error{"a": typedNil},
+			},
+			// Two errors exercise the sort, which calls Error() on each.
+			"multiple responses": {
+				name: "conjur",
+				errs: map[string]error{"a": typedNil, "b": typedNil},
+			},
+			"GetValues error": {
+				name:         "conjur",
+				response:     plugin_v1.ProviderResponse{Value: []byte("ok")},
+				getValuesErr: typedNil,
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				resolver := newFakeResolver(provider)
+
+				var values map[string][]byte
+				var err error
+				require.NotPanics(t, func() {
+					values, err = resolver.Resolve(credentials)
+				})
+				assert.NoError(t, err)
+				assert.Contains(t, values, "a")
+				assert.Contains(t, values, "b")
+			})
 		}
 	})
 }

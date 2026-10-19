@@ -37,7 +37,13 @@ const (
 //
 // ServiceName is NOT populated by the provider adapter — GetValues has no
 // access to the secretless.yml service key. It is injected by
-// proxyservice.credsRetriever after Resolve() returns, using errors.As.
+// proxyservice.credsRetriever after Resolve() returns, by walking the error
+// tree and setting it on every *CredentialFetchError that has none.
+//
+// ServiceName is set in place, so the Resolver copies each
+// *CredentialFetchError a provider returns. A provider may therefore cache and
+// return the same instance. It must return the error unwrapped (not via
+// fmt.Errorf("%w")), since the Resolver cannot copy a wrapped one.
 type CredentialFetchError struct {
 	// Code is a machine-readable failure class.
 	Code CredentialFetchCode

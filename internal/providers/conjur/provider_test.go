@@ -1,48 +1,319 @@
 package conjur
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/cyberark/conjur-api-go/conjurapi"
+	"github.com/cyberark/conjur-api-go/conjurapi/authn"
 	"github.com/cyberark/conjur-authn-k8s-client/pkg/access_token"
 	plugin_v1 "github.com/cyberark/secretless-broker/internal/plugin/v1"
 	sbversion "github.com/cyberark/secretless-broker/pkg/secretless"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+const testApplianceURL = "https://conjur.example.com"
 
 type mockConjurClient struct{}
 
-func (m *mockConjurClient) RetrieveSecret(id string) ([]byte, error) {
-	return []byte("dummy"), nil
+func (m *mockConjurClient) RetrieveSecret(string) ([]byte, error) {
+	return []byte("s3cr3t"), nil
 }
 
-func TestProviderFactory_TokenFile(t *testing.T) {
-	os.Setenv("CONJUR_AUTHN_TOKEN_FILE", "/tmp/token")
-	os.Setenv("CONJUR_ACCOUNT", "dev")
-	os.Setenv("CONJUR_APPLIANCE_URL", "http://conjur")
+func (m *mockConjurClient) Authenticate(authn.LoginPair) ([]byte, error) {
+	return []byte("token"), nil
+}
 
-	f, _ := os.Create("/tmp/token")
-	f.Close()
+type mockClientFactory struct {
+	calls         atomic.Int32
+	failFirstCall bool
+	gotConfig     conjurapi.Config
+	gotTelemetry  []conjurapi.Telemetry
+}
+
+func (f *mockClientFactory) newClient(config conjurapi.Config, telemetry ...conjurapi.Telemetry) (ConjurClient, error) {
+	if f.calls.Add(1) == 1 && f.failFirstCall {
+		return nil, errors.New("conjur unreachable")
+	}
+	f.gotConfig = config
+	f.gotTelemetry = telemetry
+	return &mockConjurClient{}, nil
+}
+
+type mockStorageModeSetter struct {
+	calls atomic.Int32
+}
+
+func (s *mockStorageModeSetter) set(conjurapi.CredentialStorageMode) {
+	s.calls.Add(1)
+}
+
+// setTestEnv isolates the test from the developer's Conjur configuration and
+// authentication environment, then applies env on top.
+func setTestEnv(t *testing.T, applianceURL string, env map[string]string) {
+	t.Helper()
+
+	t.Setenv("CONJURRC", filepath.Join(t.TempDir(), "conjurrc"))
+	t.Setenv("CONJUR_APPLIANCE_URL", applianceURL)
+	t.Setenv("CONJUR_ACCOUNT", "dev")
+	for _, name := range []string{
+		"CONJUR_AUTHN_LOGIN",
+		"CONJUR_AUTHN_API_KEY",
+		"CONJUR_AUTHN_TOKEN_FILE",
+		"CONJUR_AUTHN_URL",
+	} {
+		t.Setenv(name, "")
+	}
+	for name, value := range env {
+		t.Setenv(name, value)
+	}
+}
+
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	return &buf
+}
+
+func newAPIKeyProvider(t *testing.T, factory *mockClientFactory) *Provider {
+	t.Helper()
+
+	setTestEnv(t, testApplianceURL, map[string]string{
+		"CONJUR_AUTHN_LOGIN":   "admin",
+		"CONJUR_AUTHN_API_KEY": "api-key",
+	})
+	provider, err := newProvider(
+		plugin_v1.ProviderOptions{Name: "conjur"},
+		factory.newClient,
+		(&mockStorageModeSetter{}).set,
+	)
+	require.NoError(t, err)
+	return provider
+}
+
+func TestProviderFactory(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		requests.Add(1)
+	}))
+	defer server.Close()
+
+	jwtTokenPath := filepath.Join(t.TempDir(), "jwt")
+	require.NoError(t, os.WriteFile(jwtTokenPath, []byte("jwt"), 0600))
+
+	k8sEnv := func(authnURL string) map[string]string {
+		return map[string]string{
+			"CONJUR_AUTHN_URL":       authnURL,
+			"CONJUR_AUTHN_LOGIN":     "host/conjur/authn-k8s/test/apps/secretless",
+			"MY_POD_NAME":            "secretless",
+			"MY_POD_NAMESPACE":       "default",
+			"CONJUR_SSL_CERTIFICATE": "dummy-cert",
+			"JWT_TOKEN_PATH":         jwtTokenPath,
+		}
+	}
+
+	testCases := []struct {
+		description  string
+		env          map[string]string
+		expectedMode authnMode
+		expectWarn   bool
+	}{
+		{
+			description: "CT-01 API key selects P1",
+			env: map[string]string{
+				"CONJUR_AUTHN_LOGIN":   "admin",
+				"CONJUR_AUTHN_API_KEY": "api-key",
+			},
+			expectedMode: authnModeAPIKey,
+		},
+		{
+			description:  "CT-02 token file selects P2",
+			env:          map[string]string{"CONJUR_AUTHN_TOKEN_FILE": "/run/conjur/token"},
+			expectedMode: authnModeTokenFile,
+		},
+		{
+			description:  "CT-03 authn-k8s URL selects P3",
+			env:          k8sEnv(server.URL + "/authn-k8s/test"),
+			expectedMode: authnModeK8s,
+		},
+		{
+			description:  "CT-04 no authentication env vars selects P4",
+			expectedMode: authnModeEnvironment,
+		},
+		{
+			description: "CT-05 API key and authn-k8s URL selects P1 and warns",
+			env: map[string]string{
+				"CONJUR_AUTHN_LOGIN":   "admin",
+				"CONJUR_AUTHN_API_KEY": "api-key",
+				"CONJUR_AUTHN_URL":     server.URL + "/authn-k8s/test",
+			},
+			expectedMode: authnModeAPIKey,
+			expectWarn:   true,
+		},
+		{
+			description:  "authn-jwt URL selects P3",
+			env:          k8sEnv(server.URL + "/authn-jwt/test"),
+			expectedMode: authnModeK8s,
+		},
+		{
+			description:  "login without API key selects P4",
+			env:          map[string]string{"CONJUR_AUTHN_LOGIN": "admin"},
+			expectedMode: authnModeEnvironment,
+		},
+		{
+			description: "token file and authn-k8s URL selects P2 without warning",
+			env: map[string]string{
+				"CONJUR_AUTHN_TOKEN_FILE": "/run/conjur/token",
+				"CONJUR_AUTHN_URL":        server.URL + "/authn-k8s/test",
+			},
+			expectedMode: authnModeTokenFile,
+		},
+		{
+			description:  "unsupported authn URL selects P4",
+			env:          map[string]string{"CONJUR_AUTHN_URL": "other"},
+			expectedMode: authnModeEnvironment,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.description, func(t *testing.T) {
+			setTestEnv(t, server.URL, tc.env)
+			logs := captureLog(t)
+			factory := &mockClientFactory{}
+			setter := &mockStorageModeSetter{}
+
+			provider, err := newProvider(
+				plugin_v1.ProviderOptions{Name: "conjur"},
+				factory.newClient,
+				setter.set,
+			)
+
+			require.NoError(t, err)
+			assert.Equal(t, tc.expectedMode, provider.mode)
+			assert.Zero(t, factory.calls.Load(), "ClientFactory must not be called at factory time")
+			assert.Zero(t, setter.calls.Load(), "StorageModeSetter must not be called at factory time")
+			assert.Zero(t, requests.Load(), "ProviderFactory must not make network calls")
+			assert.Nil(t, provider.Conjur)
+			assert.Nil(t, provider.Authenticator)
+			assert.Equal(t, tc.expectedMode == authnModeK8s, provider.AuthenticatorConfig != nil)
+
+			if tc.expectWarn {
+				assert.Equal(t, 1, strings.Count(logs.String(), "WARN:"))
+				for _, name := range []string{"CONJUR_AUTHN_LOGIN", "CONJUR_AUTHN_API_KEY", "CONJUR_AUTHN_URL"} {
+					assert.Contains(t, logs.String(), name)
+				}
+			} else {
+				assert.NotContains(t, logs.String(), "WARN")
+			}
+		})
+	}
+}
+
+func TestProviderFactory_Defaults(t *testing.T) {
+	setTestEnv(t, testApplianceURL, nil)
 
 	provider, err := ProviderFactory(plugin_v1.ProviderOptions{Name: "test"})
-	assert.NoError(t, err)
+
+	require.NoError(t, err)
 	assert.Equal(t, "test", provider.GetName())
-	os.Remove("/tmp/token")
+	conjurProvider := provider.(*Provider)
+	assert.NotNil(t, conjurProvider.clientFactory)
+	assert.NotNil(t, conjurProvider.storageModeSetter)
 }
 
-func TestProviderFactory_Error(t *testing.T) {
-	os.Unsetenv("CONJUR_AUTHN_LOGIN")
-	os.Unsetenv("CONJUR_AUTHN_API_KEY")
-	os.Unsetenv("CONJUR_AUTHN_TOKEN_FILE")
-	os.Unsetenv("CONJUR_AUTHN_URL")
+func TestProvider_LazyClientInit(t *testing.T) {
+	factory := &mockClientFactory{}
+	provider := newAPIKeyProvider(t, factory)
 
-	_, err := ProviderFactory(plugin_v1.ProviderOptions{Name: "test"})
+	for range 2 {
+		values, err := provider.GetValues("db/password")
+		require.NoError(t, err)
+		assert.NoError(t, values["db/password"].Error)
+		assert.Equal(t, []byte("s3cr3t"), values["db/password"].Value)
+	}
+
+	assert.Equal(t, int32(1), factory.calls.Load())
+	assert.Equal(t, "dev", factory.gotConfig.Account)
+	assert.Equal(t, testApplianceURL, factory.gotConfig.ApplianceURL)
+	assert.Equal(t, []conjurapi.Telemetry{telemetryData}, factory.gotTelemetry)
+}
+
+func TestProvider_LazyClientInit_RetriesAfterFailure(t *testing.T) {
+	factory := &mockClientFactory{failFirstCall: true}
+	provider := newAPIKeyProvider(t, factory)
+
+	values, err := provider.GetValues("db/password")
+	require.NoError(t, err)
+	assert.ErrorContains(t, values["db/password"].Error, "conjur unreachable")
+	assert.Nil(t, provider.Conjur)
+
+	values, err = provider.GetValues("db/password")
+	require.NoError(t, err)
+	assert.NoError(t, values["db/password"].Error)
+	assert.Equal(t, []byte("s3cr3t"), values["db/password"].Value)
+
+	assert.Equal(t, int32(2), factory.calls.Load())
+}
+
+func TestProvider_LazyClientInit_Concurrent(t *testing.T) {
+	factory := &mockClientFactory{}
+	provider := newAPIKeyProvider(t, factory)
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			value, err := provider.GetValue("db/password")
+			assert.NoError(t, err)
+			assert.Equal(t, []byte("s3cr3t"), value)
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	assert.Equal(t, int32(1), factory.calls.Load())
+}
+
+func TestProvider_GetValue_AccessTokenWithoutCredentials_NoInit(t *testing.T) {
+	setTestEnv(t, testApplianceURL, nil)
+	factory := &mockClientFactory{}
+	provider, err := newProvider(
+		plugin_v1.ProviderOptions{Name: "conjur"},
+		factory.newClient,
+		(&mockStorageModeSetter{}).set,
+	)
+	require.NoError(t, err)
+
+	_, err = provider.GetValue("accessToken")
+
 	assert.Error(t, err)
+	assert.Zero(t, factory.calls.Load())
+}
+
+func Test_newClientFromEnvironment_ReturnsNilOnError(t *testing.T) {
+	client, err := newClientFromEnvironment(conjurapi.Config{})
+
+	assert.Error(t, err)
+	// assert.Nil would also accept a typed nil wrapped in the interface.
+	assert.True(t, client == nil, "expected an untyped nil ConjurClient")
 }
 
 func TestProvider_GetName(t *testing.T) {
@@ -116,22 +387,13 @@ func (m *mockTokenTimeout) GetTokenTimeout() time.Duration {
 
 func TestProviderFactory_AuthenticatorConfigError(t *testing.T) {
 	// Simulate urlSupported returns true, but config fails
-	os.Setenv("CONJUR_AUTHN_URL", "authn-k8s/abc")
-	os.Unsetenv("CONJUR_AUTHN_LOGIN")
-	os.Unsetenv("CONJUR_AUTHN_API_KEY")
-	os.Unsetenv("CONJUR_AUTHN_TOKEN_FILE")
-	// Unset required env for config to fail
-	os.Unsetenv("CONJUR_ACCOUNT")
+	setTestEnv(t, testApplianceURL, map[string]string{
+		"CONJUR_AUTHN_URL": "authn-k8s/abc",
+		// Unset required env for config to fail
+		"CONJUR_ACCOUNT": "",
+	})
 	_, err := ProviderFactory(plugin_v1.ProviderOptions{Name: "test"})
 	assert.Error(t, err)
-	os.Unsetenv("CONJUR_AUTHN_URL")
-}
-
-func TestProviderFactory_UnsupportedURL(t *testing.T) {
-	os.Setenv("CONJUR_AUTHN_URL", "other")
-	_, err := ProviderFactory(plugin_v1.ProviderOptions{Name: "test"})
-	assert.Error(t, err)
-	os.Unsetenv("CONJUR_AUTHN_URL")
 }
 
 type mockAuthenticatorSuccess struct {

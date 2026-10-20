@@ -75,6 +75,7 @@ type Provider struct {
 	AuthnURL string
 
 	mode              authnMode
+	tokenFile         string
 	clientFactory     ClientFactory
 	storageModeSetter StorageModeSetter
 
@@ -82,9 +83,22 @@ type Provider struct {
 	initMu sync.Mutex
 }
 
-// newClientFromEnvironment is the default ClientFactory.
-func newClientFromEnvironment(config conjurapi.Config, telemetry ...conjurapi.Telemetry) (ConjurClient, error) {
-	client, err := conjurapi.NewClientFromEnvironment(config, telemetry...)
+// newClient is the default ClientFactory. It uses the constructor of the
+// selected mode rather than NewClientFromEnvironment for every mode, because
+// NewClientFromEnvironment prefers other authentication settings (e.g. a token
+// file) over the API key.
+func (p *Provider) newClient(config conjurapi.Config, telemetry ...conjurapi.Telemetry) (ConjurClient, error) {
+	var client *conjurapi.Client
+	var err error
+
+	switch p.mode {
+	case authnModeAPIKey:
+		client, err = conjurapi.NewClientFromKey(config, authn.LoginPair{Login: p.Username, APIKey: p.APIKey}, telemetry...)
+	case authnModeTokenFile:
+		client, err = conjurapi.NewClientFromTokenFile(config, p.tokenFile, telemetry...)
+	default:
+		client, err = conjurapi.NewClientFromEnvironment(config, telemetry...)
+	}
 	if err != nil {
 		// Returning client here would wrap a nil *conjurapi.Client in a
 		// non-nil ConjurClient.
@@ -106,13 +120,15 @@ func newClientFromEnvironment(config conjurapi.Config, telemetry ...conjurapi.Te
 // The mode is selected in the order above. The Conjur client is constructed on
 // the first GetValue call, so no network calls are made here.
 func ProviderFactory(options plugin_v1.ProviderOptions) (plugin_v1.Provider, error) {
-	provider, err := newProvider(options, newClientFromEnvironment, conjurapi.WithDefaultCredentialStorageMode)
+	provider, err := newProvider(options, nil, conjurapi.WithDefaultCredentialStorageMode)
 	if err != nil {
 		return nil, err
 	}
 	return provider, nil
 }
 
+// newProvider constructs a Provider. A nil clientFactory selects the default,
+// Provider.newClient.
 func newProvider(
 	options plugin_v1.ProviderOptions,
 	clientFactory ClientFactory,
@@ -137,13 +153,17 @@ func newProvider(
 		AuthnURL:            os.Getenv("CONJUR_AUTHN_URL"),
 		AuthenticationMutex: &sync.Mutex{},
 		Version:             version,
+		tokenFile:           os.Getenv("CONJUR_AUTHN_TOKEN_FILE"),
 		clientFactory:       clientFactory,
 		storageModeSetter:   storageModeSetter,
+	}
+	if provider.clientFactory == nil {
+		provider.clientFactory = provider.newClient
 	}
 	provider.mode = selectAuthnMode(
 		provider.Username,
 		provider.APIKey,
-		os.Getenv("CONJUR_AUTHN_TOKEN_FILE"),
+		provider.tokenFile,
 		provider.AuthnURL,
 	)
 

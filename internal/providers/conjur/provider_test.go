@@ -3,6 +3,8 @@ package conjur
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
@@ -19,6 +21,7 @@ import (
 	"github.com/cyberark/conjur-api-go/conjurapi/authn"
 	"github.com/cyberark/conjur-authn-k8s-client/pkg/access_token"
 	plugin_v1 "github.com/cyberark/secretless-broker/internal/plugin/v1"
+	"github.com/cyberark/secretless-broker/internal/plugin/v1/testutils"
 	sbversion "github.com/cyberark/secretless-broker/pkg/secretless"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -72,6 +75,7 @@ func setTestEnv(t *testing.T, applianceURL string, env map[string]string) {
 		"CONJUR_AUTHN_LOGIN",
 		"CONJUR_AUTHN_API_KEY",
 		"CONJUR_AUTHN_TOKEN_FILE",
+		"CONJUR_AUTHN_TOKEN",
 		"CONJUR_AUTHN_URL",
 	} {
 		t.Setenv(name, "")
@@ -308,12 +312,129 @@ func TestProvider_GetValue_AccessTokenWithoutCredentials_NoInit(t *testing.T) {
 	assert.Zero(t, factory.calls.Load())
 }
 
-func Test_newClientFromEnvironment_ReturnsNilOnError(t *testing.T) {
-	client, err := newClientFromEnvironment(conjurapi.Config{})
+func TestProvider_newClient_ReturnsNilOnError(t *testing.T) {
+	for _, mode := range []authnMode{authnModeAPIKey, authnModeTokenFile, authnModeEnvironment} {
+		t.Run(string(mode), func(t *testing.T) {
+			provider := &Provider{mode: mode}
 
-	assert.Error(t, err)
-	// assert.Nil would also accept a typed nil wrapped in the interface.
-	assert.True(t, client == nil, "expected an untyped nil ConjurClient")
+			client, err := provider.newClient(conjurapi.Config{})
+
+			assert.Error(t, err)
+			// assert.Nil would also accept a typed nil wrapped in the interface.
+			assert.True(t, client == nil, "expected an untyped nil ConjurClient")
+		})
+	}
+}
+
+// accessToken returns a Conjur access token whose subject identifies it.
+func accessToken(t *testing.T, subject string) []byte {
+	t.Helper()
+
+	payload, err := json.Marshal(map[string]interface{}{"sub": subject, "iat": time.Now().Unix()})
+	require.NoError(t, err)
+	token, err := json.Marshal(map[string]string{
+		"protected": base64.StdEncoding.EncodeToString([]byte("{}")),
+		"payload":   base64.StdEncoding.EncodeToString(payload),
+		"signature": base64.StdEncoding.EncodeToString([]byte("signature")),
+	})
+	require.NoError(t, err)
+	return token
+}
+
+// tokenSubject returns the subject of the access token in a Conjur
+// Authorization header.
+func tokenSubject(t *testing.T, authorization string) string {
+	t.Helper()
+
+	encoded := strings.TrimSuffix(strings.TrimPrefix(authorization, `Token token="`), `"`)
+	tokenJSON, err := base64.StdEncoding.DecodeString(encoded)
+	require.NoError(t, err)
+	var token struct{ Payload string }
+	require.NoError(t, json.Unmarshal(tokenJSON, &token))
+	payloadJSON, err := base64.StdEncoding.DecodeString(token.Payload)
+	require.NoError(t, err)
+	var payload struct{ Sub string }
+	require.NoError(t, json.Unmarshal(payloadJSON, &payload))
+	return payload.Sub
+}
+
+func writeAccessTokenFile(t *testing.T, subject string) string {
+	t.Helper()
+
+	path := filepath.Join(t.TempDir(), "access-token")
+	require.NoError(t, os.WriteFile(path, accessToken(t, subject), 0600))
+	return path
+}
+
+func TestProviderFactory_DefaultClientFactoryUsesModeCredentials(t *testing.T) {
+	apiKeyToken := accessToken(t, "api-key")
+	var mu sync.Mutex
+	var authorization string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/authn/dev/admin/authenticate"):
+			w.Write(apiKeyToken)
+		case strings.HasPrefix(r.URL.Path, "/secrets/dev/variable/"):
+			mu.Lock()
+			authorization = r.Header.Get("Authorization")
+			mu.Unlock()
+			w.Write([]byte("s3cr3t"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	testCases := []struct {
+		description     string
+		env             map[string]string
+		envAfterFactory map[string]string
+		expectedSubject string
+	}{
+		{
+			description: "API key is used even when a token file is also set",
+			env: map[string]string{
+				"CONJUR_AUTHN_LOGIN":      "admin",
+				"CONJUR_AUTHN_API_KEY":    "api-key",
+				"CONJUR_AUTHN_TOKEN_FILE": writeAccessTokenFile(t, "token-file"),
+			},
+			expectedSubject: "api-key",
+		},
+		{
+			description: "token file path is captured at factory time",
+			env: map[string]string{
+				"CONJUR_AUTHN_TOKEN_FILE": writeAccessTokenFile(t, "token-file"),
+			},
+			envAfterFactory: map[string]string{
+				"CONJUR_AUTHN_TOKEN_FILE": writeAccessTokenFile(t, "changed-token-file"),
+			},
+			expectedSubject: "token-file",
+		},
+		{
+			description: "environment fallback uses the SDK's environment authenticator",
+			env: map[string]string{
+				"CONJUR_AUTHN_TOKEN": string(accessToken(t, "environment-token")),
+			},
+			expectedSubject: "environment-token",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.description, func(t *testing.T) {
+			setTestEnv(t, server.URL, tc.env)
+			provider, err := ProviderFactory(plugin_v1.ProviderOptions{Name: "conjur"})
+			require.NoError(t, err)
+			for name, value := range tc.envAfterFactory {
+				t.Setenv(name, value)
+			}
+
+			t.Run("Provides", testutils.CanProvide(provider, "db/password", "s3cr3t"))
+
+			mu.Lock()
+			defer mu.Unlock()
+			assert.Equal(t, tc.expectedSubject, tokenSubject(t, authorization))
+		})
+	}
 }
 
 func TestProvider_GetName(t *testing.T) {

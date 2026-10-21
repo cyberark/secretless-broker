@@ -560,6 +560,11 @@ func TestUnpackAuthRequestPubKeyResponse(t *testing.T) {
 			input:         []byte{0x02, 0x00, 0x00, 0x04, 0x01, 0x01, 0x02},
 			expectedError: "no pem data found, data: \x01\x02",
 		},
+		{
+			name:          "packet too short (< 5 bytes) returns error",
+			input:         []byte{0x01, 0x02},
+			expectedError: "malformed public key response packet: too short",
+		},
 	}
 
 	for _, tc := range testCases {
@@ -629,4 +634,77 @@ func TestUnpackAuthMoreDataResponse(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestGetPacketType_ShortPacket verifies the bounds guard: a packet
+// shorter than 5 bytes must return 0 rather than panic with index out of range.
+func TestGetPacketType_ShortPacket(t *testing.T) {
+	testCases := []struct {
+		name     string
+		packet   []byte
+		expected byte
+	}{
+		{
+			name:     "empty packet returns 0",
+			packet:   []byte{},
+			expected: 0,
+		},
+		{
+			name:     "4-byte header only (no payload byte) returns 0",
+			packet:   []byte{0x01, 0x00, 0x00, 0x00},
+			expected: 0,
+		},
+		{
+			name:     "5-byte packet returns correct payload byte",
+			packet:   []byte{0x01, 0x00, 0x00, 0x00, 0xff},
+			expected: 0xff,
+		},
+		{
+			name:     "longer packet returns correct payload byte",
+			packet:   []byte{0x03, 0x00, 0x00, 0x01, 0x00, 0xab, 0xcd},
+			expected: 0x00,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.expected, GetPacketType(tc.packet))
+		})
+	}
+}
+
+// TestUnpackErrResponse_TruncatedSQLState verifies the bounds guard:
+// an error packet that starts the SQL-state field ('#') but then ends without
+// the required 5 state bytes must return an error, not panic.
+func TestUnpackErrResponse_TruncatedSQLState(t *testing.T) {
+	// Minimum 8-byte packet that passes CheckPacketLength(8,...):
+	//   header(4) + type(0xff) + errno(2) + '#'(1) — SQL state bytes absent.
+	packet := []byte{
+		0x04, 0x00, 0x00, 0x00, // header
+		0xff,       // error packet type
+		0xe9, 0x03, // errno = 1001 (little-endian)
+		0x23, // '#' SQL-state marker — but the 5 state bytes are missing
+	}
+	err := UnpackErrResponse(packet)
+	assert.EqualError(t, err, "ERROR: 1001 (): malformed error packet: SQL state truncated")
+}
+
+// TestUnpackHandshakeV10_MalformedAuthPluginDataLength verifies when a server
+// sends authPluginDataLength=8 the computed numBytes is 0 and indexing
+// salt2[numBytes-1] = salt2[-1] previously panicked.
+// The packet is the 5.5.56 fixture from TestUnpackHandshakeV10 with byte 32
+// (authPluginDataLength) changed from 0x15 to 0x08.
+func TestUnpackHandshakeV10_MalformedAuthPluginDataLength(t *testing.T) {
+	packet := []byte{
+		0x4a, 0x00, 0x00, 0x00, 0x0a, 0x35, 0x2e, 0x35, 0x2e, 0x35, 0x36, 0x00, 0x5e, 0x06, 0x00, 0x00,
+		0x48, 0x6a, 0x5b, 0x6a, 0x24, 0x71, 0x30, 0x3a, 0x00, 0xff, 0xf7, 0x08, 0x02, 0x00, 0x0f, 0x80,
+		0x08,                                                       // authPluginDataLength = 8 → numBytes = 0; was: panic at salt2[-1]; now: error
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // reserved (10 bytes)
+		0x6f, 0x43, 0x40, 0x56, 0x6e, 0x4b, 0x68, 0x4a, 0x79, 0x46, 0x30, 0x5a, 0x00,
+		0x6d, 0x79, 0x73, 0x71, 0x6c, 0x5f, 0x6e, 0x61, 0x74, 0x69, 0x76, 0x65, 0x5f, 0x70, 0x61, 0x73,
+		0x73, 0x77, 0x6f, 0x72, 0x64, 0x00,
+	}
+	result, err := UnpackHandshakeV10(packet)
+	assert.EqualError(t, err, "malformed handshake: authPluginDataLength too small")
+	assert.Nil(t, result)
 }

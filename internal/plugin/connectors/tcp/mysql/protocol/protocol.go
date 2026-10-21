@@ -88,7 +88,13 @@ func UnpackErrResponse(data []byte) error {
 	// SQL State [optional: # + 5bytes string]
 	if data[pos] == '#' {
 		pos++
-
+		if len(data) < pos+5 {
+			return Error{
+				Code:     errno,
+				SQLState: "",
+				Message:  "malformed error packet: SQL state truncated",
+			}
+		}
 		sqlstate = string(data[pos : pos+5])
 		pos = pos + 5
 	}
@@ -109,6 +115,9 @@ func UnpackErrResponse(data []byte) error {
 //	int<1> PacketType (0xFF)
 //	... more ...
 func GetPacketType(packet []byte) byte {
+	if len(packet) < 5 {
+		return 0
+	}
 	return packet[4]
 }
 
@@ -331,6 +340,9 @@ func UnpackHandshakeV10(packet []byte) (*HandshakeV10, error) {
 		numBytes = int(authPluginDataLength) - 8
 		if numBytes < 0 || numBytes > 13 {
 			numBytes = 13
+		}
+		if numBytes == 0 {
+			return nil, errors.New("malformed handshake: authPluginDataLength too small")
 		}
 
 		salt2 := make([]byte, numBytes)
@@ -915,6 +927,9 @@ func UnpackAuthSwitchRequest(data []byte) (*AuthSwitchRequest, error) {
 
 // UnpackAuthRequestPubKeyResponse decodes a response from the server to a request for its public key.
 func UnpackAuthRequestPubKeyResponse(data []byte) (*rsa.PublicKey, error) {
+	if len(data) < 5 {
+		return nil, fmt.Errorf("malformed public key response packet: too short")
+	}
 	// Parse public key
 	if data[4] != ResponseAuthMoreData {
 		return nil, fmt.Errorf("expected ResponseAuthMoreData packet")
@@ -969,6 +984,7 @@ func CheckPacketLength(expected int, packet []byte) error {
 // https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_connection_phase_packets_protocol_handshake_response.html#sect_protocol_connection_phase_packets_protocol_handshake_response41
 // SHA1( password ) XOR SHA1( "20-bytes random data from server" <concat> SHA1( SHA1( password ) ) )
 func NativePassword(password []byte, salt []byte) (nativePassword []byte, err error) {
+	// file deepcode ignore InsecureHash: SHA1 is mandated by MySQL's mysql_native_password authentication protocol
 	sha1 := sha1.New()
 	sha1.Write(password)
 	passwordSHA1 := sha1.Sum(nil)
@@ -1089,6 +1105,7 @@ func EncryptPassword(password string, seed []byte, pub *rsa.PublicKey) ([]byte, 
 		j := i % len(seed)
 		plain[i] ^= seed[j]
 	}
+	// file deepcode ignore InsecureHash: SHA1 is required by MySQL's caching_sha2_password RSA key exchange (OAEP hash parameter)
 	sha1 := sha1.New()
 	return rsa.EncryptOAEP(sha1, rand.Reader, pub, plain, nil)
 }

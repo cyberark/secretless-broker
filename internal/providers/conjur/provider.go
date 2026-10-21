@@ -25,6 +25,37 @@ const authenticatorTokenFile = "/run/conjur/access-token"
 
 var supportedAuthentications = []string{"authn-k8s", "authn-jwt"}
 
+// authnMode identifies how the provider authenticates to Conjur. It is
+// selected once, by ProviderFactory, from environment variables.
+type authnMode string
+
+const (
+	// authnModeAPIKey (P1) is selected when CONJUR_AUTHN_LOGIN and
+	// CONJUR_AUTHN_API_KEY are both set.
+	authnModeAPIKey authnMode = "api-key"
+	// authnModeTokenFile (P2) is selected when CONJUR_AUTHN_TOKEN_FILE is set.
+	authnModeTokenFile authnMode = "token-file"
+	// authnModeK8s (P3) is selected when CONJUR_AUTHN_URL points at an
+	// authn-k8s or authn-jwt endpoint.
+	authnModeK8s authnMode = "k8s-in-process"
+	// authnModeEnvironment (P4) is the fallback when none of the above is set.
+	authnModeEnvironment authnMode = "environment"
+)
+
+// ConjurClient is the subset of *conjurapi.Client used by the provider.
+type ConjurClient interface {
+	RetrieveSecret(variableID string) ([]byte, error)
+	Authenticate(loginPair authn.LoginPair) ([]byte, error)
+}
+
+// ClientFactory constructs the ConjurClient used in every mode except the
+// K8s in-process mode.
+type ClientFactory func(conjurapi.Config, ...conjurapi.Telemetry) (ConjurClient, error)
+
+// StorageModeSetter sets the conjurapi package-level default credential
+// storage mode.
+type StorageModeSetter func(conjurapi.CredentialStorageMode)
+
 // Provider provides data values from the Conjur vault.
 type Provider struct {
 	// Data related to Provider config
@@ -32,7 +63,7 @@ type Provider struct {
 	Authenticator       authenticator.Authenticator
 	AuthenticatorConfig authnConfig.Configuration
 	Config              conjurapi.Config
-	Conjur              *conjurapi.Client
+	Conjur              ConjurClient
 	Version             string
 	Name                string
 
@@ -42,6 +73,41 @@ type Provider struct {
 
 	// Authn URL for K8s-authenticator based auth
 	AuthnURL string
+
+	mode              authnMode
+	tokenFile         string
+	clientFactory     ClientFactory
+	storageModeSetter StorageModeSetter
+
+	// initMu serializes the construction of Conjur on first use.
+	initMu sync.Mutex
+	// initErr and initFailedAt record the last failed construction of Conjur.
+	initErr      error
+	initFailedAt time.Time
+}
+
+// newClient is the default ClientFactory. It uses the constructor of the
+// selected mode rather than NewClientFromEnvironment for every mode, because
+// NewClientFromEnvironment prefers other authentication settings (e.g. a token
+// file) over the API key.
+func (p *Provider) newClient(config conjurapi.Config, telemetry ...conjurapi.Telemetry) (ConjurClient, error) {
+	var client *conjurapi.Client
+	var err error
+
+	switch p.mode {
+	case authnModeAPIKey:
+		client, err = conjurapi.NewClientFromKey(config, authn.LoginPair{Login: p.Username, APIKey: p.APIKey}, telemetry...)
+	case authnModeTokenFile:
+		client, err = conjurapi.NewClientFromTokenFile(config, p.tokenFile, telemetry...)
+	default:
+		client, err = conjurapi.NewClientFromEnvironment(config, telemetry...)
+	}
+	if err != nil {
+		// Returning client here would wrap a nil *conjurapi.Client in a
+		// non-nil ConjurClient.
+		return nil, err
+	}
+	return client, nil
 }
 
 // ProviderFactory constructs a Conjur Provider. The API client is configured from
@@ -51,101 +117,108 @@ type Provider struct {
 //   - A path to a file where a Conjur access token is stored
 //   - Config info to use the Conjur k8s authenticator client to retrieve an access token
 //     from Conjur (i.e. Conjur version, account, authn url, username, and SSL cert)
+//   - None of the above, in which case the client is constructed from the
+//     environment and any stored credentials
+//
+// The mode is selected in the order above. The Conjur client is constructed on
+// the first GetValue call, so no network calls are made here.
 func ProviderFactory(options plugin_v1.ProviderOptions) (plugin_v1.Provider, error) {
+	provider, err := newProvider(options, nil, conjurapi.WithDefaultCredentialStorageMode)
+	if err != nil {
+		return nil, err
+	}
+	return provider, nil
+}
+
+// newProvider constructs a Provider. A nil clientFactory selects the default,
+// Provider.newClient.
+func newProvider(
+	options plugin_v1.ProviderOptions,
+	clientFactory ClientFactory,
+	storageModeSetter StorageModeSetter,
+) (*Provider, error) {
 	config, err := conjurapi.LoadConfig()
 	if err != nil {
 		return nil, fmt.Errorf("ERROR: Conjur provider could not load configuration: %s", err)
 	}
 	config.CredentialStorage = conjurapi.CredentialStorageNone
 
-	var apiKey, authnURL, tokenFile, username, version string
-	var conjurAuthenticator authenticator.Authenticator
-	var conjurAuthenticatorConf authnConfig.Configuration
-	var conjur *conjurapi.Client
-	var provider *Provider
-
-	authenticationMutex := &sync.Mutex{}
-
-	username = os.Getenv("CONJUR_AUTHN_LOGIN")
-	apiKey = os.Getenv("CONJUR_AUTHN_API_KEY")
-	tokenFile = os.Getenv("CONJUR_AUTHN_TOKEN_FILE")
-	authnURL = os.Getenv("CONJUR_AUTHN_URL")
-	version = os.Getenv("CONJUR_VERSION")
-
+	version := os.Getenv("CONJUR_VERSION")
 	if len(version) == 0 {
 		version = "5"
 	}
 
-	provider = &Provider{
+	provider := &Provider{
 		Name:                options.Name,
 		Config:              config,
-		Username:            username,
-		AuthenticatorConfig: conjurAuthenticatorConf,
-		APIKey:              apiKey,
-		AuthnURL:            authnURL,
-		AuthenticationMutex: authenticationMutex,
+		Username:            os.Getenv("CONJUR_AUTHN_LOGIN"),
+		APIKey:              os.Getenv("CONJUR_AUTHN_API_KEY"),
+		AuthnURL:            os.Getenv("CONJUR_AUTHN_URL"),
+		AuthenticationMutex: &sync.Mutex{},
 		Version:             version,
+		tokenFile:           os.Getenv("CONJUR_AUTHN_TOKEN_FILE"),
+		clientFactory:       clientFactory,
+		storageModeSetter:   storageModeSetter,
 	}
+	if provider.clientFactory == nil {
+		provider.clientFactory = provider.newClient
+	}
+	provider.mode = selectAuthnMode(
+		provider.Username,
+		provider.APIKey,
+		provider.tokenFile,
+		provider.AuthnURL,
+	)
 
-	switch {
-	case provider.Username != "" && provider.APIKey != "":
-		// Conjur provider using API key
+	switch provider.mode {
+	case authnModeAPIKey:
 		log.Printf("Info: Conjur provider using API key-based authentication")
-		if conjur, err = conjurapi.NewClientFromKey(provider.Config, authn.LoginPair{provider.Username, provider.APIKey}, telemetryData); err != nil {
-			return nil, fmt.Errorf("ERROR: Could not create new Conjur provider: %s", err)
-		}
-	case tokenFile != "":
-		// Conjur provider using access token
+	case authnModeTokenFile:
 		log.Printf("Info: Conjur provider using access token-based authentication")
-		if conjur, err = conjurapi.NewClientFromTokenFile(provider.Config, tokenFile, telemetryData); err != nil {
-			return nil, fmt.Errorf("ERROR: Could not create new Conjur provider: %s", err)
-		}
-	case urlSupported(provider.AuthnURL):
+	case authnModeK8s:
 		log.Printf("Info: Conjur provider doing auhtentication to conjur to endpoint %s", provider.AuthnURL)
 
-		// Load the authenticator with the config from the environment, and log in to Conjur
-		conjurAuthenticatorConf, err = authnConfig.NewConfigFromEnv()
-		if err != nil {
+		// Load the authenticator config from the environment. This only
+		// validates the environment; logging in to Conjur happens on first use.
+		if provider.AuthenticatorConfig, err = authnConfig.NewConfigFromEnv(); err != nil {
 			return nil, err
 		}
-		conjurAuthenticator, err = authenticator.NewAuthenticator(conjurAuthenticatorConf)
-
-		if err != nil {
-			return nil, fmt.Errorf("ERROR: Conjur provider could not retrieve access token using the authenticator client: %s", err)
-		}
-		provider.Authenticator = conjurAuthenticator
-		provider.AuthenticatorConfig = conjurAuthenticatorConf
-
-		refreshErr := provider.fetchAccessToken()
-		if refreshErr != nil {
-			return nil, refreshErr
-		}
-
-		go func() {
-			// Sleep until token needs refresh
-			time.Sleep(provider.AuthenticatorConfig.GetTokenTimeout())
-
-			// Authenticate in a loop
-			err := provider.fetchAccessTokenLoop()
-
-			// On repeated errors in getting the token, we need to exit the
-			// broker since the provider cannot be used.
-			if err != nil {
-				log.Fatal(err)
-			}
-		}()
-
-		// Once the token file has been loaded, create a new instance of the Conjur client
-		if conjur, err = conjurapi.NewClientFromTokenFile(provider.Config, authenticatorTokenFile, telemetryData); err != nil {
-			return nil, fmt.Errorf("ERROR: Could not create new Conjur provider: %s", err)
-		}
-	default:
-		return nil, errors.New("ERROR: Unable to construct a Conjur provider client from the available credentials")
+	case authnModeEnvironment:
+		log.Printf("Info: Conjur provider using environment-based authentication")
 	}
 
-	provider.Conjur = conjur
-
 	return provider, nil
+}
+
+// selectAuthnMode returns the authentication mode of the highest-priority
+// signal present: API key, token file, K8s authenticator URL, then the
+// environment fallback.
+func selectAuthnMode(username, apiKey, tokenFile, authnURL string) authnMode {
+	switch {
+	case username != "" && apiKey != "":
+		if urlSupported(authnURL) {
+			log.Printf(
+				"WARN: Conjur provider found conflicting authentication settings: "+
+					"CONJUR_AUTHN_LOGIN/CONJUR_AUTHN_API_KEY and CONJUR_AUTHN_URL are both set; "+
+					"using '%s' authentication mode and ignoring CONJUR_AUTHN_URL",
+				authnModeAPIKey,
+			)
+		}
+		return authnModeAPIKey
+	case tokenFile != "":
+		return authnModeTokenFile
+	case urlSupported(authnURL):
+		return authnModeK8s
+	default:
+		if authnURL != "" {
+			log.Printf(
+				"WARN: Conjur provider ignoring CONJUR_AUTHN_URL '%s': it must point at an "+
+					"authn-k8s or authn-jwt endpoint; using '%s' authentication mode",
+				authnURL, authnModeEnvironment,
+			)
+		}
+		return authnModeEnvironment
+	}
 }
 
 // GetName returns the name of the provider
@@ -163,25 +236,24 @@ func (p *Provider) GetValues(ids ...string) (map[string]plugin_v1.ProviderRespon
 //   - "accessToken"
 //   - Any Conjur variable ID
 func (p *Provider) GetValue(id string) ([]byte, error) {
-	var err error
-
 	if id == "accessToken" {
 		if p.Username != "" && p.APIKey != "" {
+			client, err := p.conjurClient()
+			if err != nil {
+				return nil, err
+			}
 			// TODO: Use a cached access token from the client, once it's exposed
-			return p.Conjur.Authenticate(authn.LoginPair{
-				p.Username,
-				p.APIKey,
+			return client.Authenticate(authn.LoginPair{
+				Login:  p.Username,
+				APIKey: p.APIKey,
 			})
 		}
 		return nil, errors.New("Error: Conjur provider can't provide an accessToken unless username and apiKey credentials are provided")
 	}
 
-	// If using the Conjur Kubernetes authenticator, ensure that the
-	// Conjur API is using the current access token
-	if p.AuthnURL != "" {
-		if p.Conjur, err = conjurapi.NewClientFromTokenFile(p.Config, authenticatorTokenFile, telemetryData); err != nil {
-			log.Fatalf("ERROR: Could not create new Conjur provider: %s", err)
-		}
+	client, err := p.conjurClient()
+	if err != nil {
+		return nil, err
 	}
 
 	tokens := strings.SplitN(id, ":", 3)
@@ -192,7 +264,84 @@ func (p *Provider) GetValue(id string) ([]byte, error) {
 		tokens = []string{p.Config.Account, tokens[0], tokens[1]}
 	}
 
-	return p.Conjur.RetrieveSecret(strings.Join(tokens, ":"))
+	return client.RetrieveSecret(strings.Join(tokens, ":"))
+}
+
+// conjurClient returns the Conjur client, constructing it on first use. A
+// failed construction is retried by calls that start after it failed.
+func (p *Provider) conjurClient() (ConjurClient, error) {
+	requestedAt := time.Now()
+	p.initMu.Lock()
+	defer p.initMu.Unlock()
+
+	var err error
+	switch {
+	case p.Conjur == nil && p.initFailedAt.After(requestedAt):
+		// Construction failed while this call waited for initMu. Retrying at
+		// once would hold initMu for another full attempt (minutes in K8s
+		// mode) while every queued request keeps waiting.
+		return nil, p.initErr
+	case p.Conjur == nil:
+		var client ConjurClient
+		if p.mode == authnModeK8s {
+			client, err = p.newK8sClient()
+		} else if client, err = p.clientFactory(p.Config, telemetryData); err != nil {
+			err = fmt.Errorf("ERROR: Could not create new Conjur provider: %s", err)
+		}
+		if err != nil {
+			p.initErr, p.initFailedAt = err, time.Now()
+			return nil, err
+		}
+		p.Conjur = client
+	case p.mode == authnModeK8s:
+		// If using the Conjur Kubernetes authenticator, ensure that the
+		// Conjur API is using the current access token
+		client, err := conjurapi.NewClientFromTokenFile(p.Config, authenticatorTokenFile, telemetryData)
+		if err != nil {
+			log.Fatalf("ERROR: Could not create new Conjur provider: %s", err)
+		}
+		p.Conjur = client
+	}
+
+	return p.Conjur, nil
+}
+
+// newK8sClient logs in to Conjur with the Kubernetes authenticator, creates a
+// client from the resulting token file and starts the token refresh loop.
+func (p *Provider) newK8sClient() (ConjurClient, error) {
+	conjurAuthenticator, err := authenticator.NewAuthenticator(p.AuthenticatorConfig)
+	if err != nil {
+		return nil, fmt.Errorf("ERROR: Conjur provider could not retrieve access token using the authenticator client: %s", err)
+	}
+	p.Authenticator = conjurAuthenticator
+
+	if err = p.fetchAccessToken(); err != nil {
+		return nil, err
+	}
+
+	// Once the token file has been loaded, create a new instance of the Conjur client
+	client, err := conjurapi.NewClientFromTokenFile(p.Config, authenticatorTokenFile, telemetryData)
+	if err != nil {
+		return nil, fmt.Errorf("ERROR: Could not create new Conjur provider: %s", err)
+	}
+
+	// Started only once the client exists, so a failed construction that is
+	// retried never leaves a second refresh loop running.
+	go func() {
+		// Sleep until token needs refresh
+		time.Sleep(p.AuthenticatorConfig.GetTokenTimeout())
+
+		// Authenticate in a loop
+		err := p.fetchAccessTokenLoop()
+
+		// On repeated errors in getting the token, we need to exit the
+		// broker since the provider cannot be used.
+		if err != nil {
+			log.Fatal(err)
+		}
+	}()
+
+	return client, nil
 }
 
 // fetchAccessToken uses the Conjur Kubernetes authenticator

@@ -135,7 +135,9 @@ func TestProviderFactory(t *testing.T) {
 		description  string
 		env          map[string]string
 		expectedMode authnMode
-		expectWarn   bool
+		// expectedWarn lists the substrings of the single expected WARN line;
+		// nil means no WARN.
+		expectedWarn []string
 	}{
 		{
 			description: "CT-01 API key selects P1",
@@ -167,7 +169,7 @@ func TestProviderFactory(t *testing.T) {
 				"CONJUR_AUTHN_URL":     server.URL + "/authn-k8s/test",
 			},
 			expectedMode: authnModeAPIKey,
-			expectWarn:   true,
+			expectedWarn: []string{"CONJUR_AUTHN_LOGIN", "CONJUR_AUTHN_API_KEY", "CONJUR_AUTHN_URL", "'api-key'"},
 		},
 		{
 			description:  "authn-jwt URL selects P3",
@@ -188,9 +190,10 @@ func TestProviderFactory(t *testing.T) {
 			expectedMode: authnModeTokenFile,
 		},
 		{
-			description:  "unsupported authn URL selects P4",
-			env:          map[string]string{"CONJUR_AUTHN_URL": "other"},
+			description:  "unsupported authn URL selects P4 and warns",
+			env:          map[string]string{"CONJUR_AUTHN_URL": "https://conjur/authn-k8/test"},
 			expectedMode: authnModeEnvironment,
+			expectedWarn: []string{"CONJUR_AUTHN_URL 'https://conjur/authn-k8/test'", "authn-k8s or authn-jwt", "'environment'"},
 		},
 	}
 
@@ -216,13 +219,13 @@ func TestProviderFactory(t *testing.T) {
 			assert.Nil(t, provider.Authenticator)
 			assert.Equal(t, tc.expectedMode == authnModeK8s, provider.AuthenticatorConfig != nil)
 
-			if tc.expectWarn {
-				assert.Equal(t, 1, strings.Count(logs.String(), "WARN:"))
-				for _, name := range []string{"CONJUR_AUTHN_LOGIN", "CONJUR_AUTHN_API_KEY", "CONJUR_AUTHN_URL"} {
-					assert.Contains(t, logs.String(), name)
-				}
-			} else {
+			if tc.expectedWarn == nil {
 				assert.NotContains(t, logs.String(), "WARN")
+				return
+			}
+			assert.Equal(t, 1, strings.Count(logs.String(), "WARN:"))
+			for _, substring := range tc.expectedWarn {
+				assert.Contains(t, logs.String(), substring)
 			}
 		})
 	}
@@ -265,6 +268,8 @@ func TestProvider_LazyClientInit_RetriesAfterFailure(t *testing.T) {
 	require.NoError(t, err)
 	assert.ErrorContains(t, values["db/password"].Error, "conjur unreachable")
 	assert.Nil(t, provider.Conjur)
+	assert.ErrorContains(t, provider.initErr, "conjur unreachable")
+	assert.False(t, provider.initFailedAt.IsZero())
 
 	values, err = provider.GetValues("db/password")
 	require.NoError(t, err)
@@ -272,6 +277,20 @@ func TestProvider_LazyClientInit_RetriesAfterFailure(t *testing.T) {
 	assert.Equal(t, []byte("s3cr3t"), values["db/password"].Value)
 
 	assert.Equal(t, int32(2), factory.calls.Load())
+}
+
+func TestProvider_LazyClientInit_ReturnsFailureFromWhileWaiting(t *testing.T) {
+	factory := &mockClientFactory{}
+	provider := newAPIKeyProvider(t, factory)
+	failure := errors.New("conjur unreachable")
+	// A failure recorded after the call starts, as if construction failed
+	// while the call waited for initMu.
+	provider.initErr, provider.initFailedAt = failure, time.Now().Add(time.Hour)
+
+	_, err := provider.GetValue("db/password")
+
+	assert.ErrorIs(t, err, failure)
+	assert.Zero(t, factory.calls.Load(), "a call that waited out a failed attempt must not start another")
 }
 
 func TestProvider_LazyClientInit_Concurrent(t *testing.T) {

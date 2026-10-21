@@ -81,6 +81,9 @@ type Provider struct {
 
 	// initMu serializes the construction of Conjur on first use.
 	initMu sync.Mutex
+	// initErr and initFailedAt record the last failed construction of Conjur.
+	initErr      error
+	initFailedAt time.Time
 }
 
 // newClient is the default ClientFactory. It uses the constructor of the
@@ -207,6 +210,13 @@ func selectAuthnMode(username, apiKey, tokenFile, authnURL string) authnMode {
 	case urlSupported(authnURL):
 		return authnModeK8s
 	default:
+		if authnURL != "" {
+			log.Printf(
+				"WARN: Conjur provider ignoring CONJUR_AUTHN_URL '%s': it must point at an "+
+					"authn-k8s or authn-jwt endpoint; using '%s' authentication mode",
+				authnURL, authnModeEnvironment,
+			)
+		}
 		return authnModeEnvironment
 	}
 }
@@ -258,13 +268,19 @@ func (p *Provider) GetValue(id string) ([]byte, error) {
 }
 
 // conjurClient returns the Conjur client, constructing it on first use. A
-// failed construction is retried on the next call.
+// failed construction is retried by calls that start after it failed.
 func (p *Provider) conjurClient() (ConjurClient, error) {
+	requestedAt := time.Now()
 	p.initMu.Lock()
 	defer p.initMu.Unlock()
 
 	var err error
 	switch {
+	case p.Conjur == nil && p.initFailedAt.After(requestedAt):
+		// Construction failed while this call waited for initMu. Retrying at
+		// once would hold initMu for another full attempt (minutes in K8s
+		// mode) while every queued request keeps waiting.
+		return nil, p.initErr
 	case p.Conjur == nil:
 		var client ConjurClient
 		if p.mode == authnModeK8s {
@@ -273,15 +289,18 @@ func (p *Provider) conjurClient() (ConjurClient, error) {
 			err = fmt.Errorf("ERROR: Could not create new Conjur provider: %s", err)
 		}
 		if err != nil {
+			p.initErr, p.initFailedAt = err, time.Now()
 			return nil, err
 		}
 		p.Conjur = client
 	case p.mode == authnModeK8s:
 		// If using the Conjur Kubernetes authenticator, ensure that the
 		// Conjur API is using the current access token
-		if p.Conjur, err = conjurapi.NewClientFromTokenFile(p.Config, authenticatorTokenFile, telemetryData); err != nil {
+		client, err := conjurapi.NewClientFromTokenFile(p.Config, authenticatorTokenFile, telemetryData)
+		if err != nil {
 			log.Fatalf("ERROR: Could not create new Conjur provider: %s", err)
 		}
+		p.Conjur = client
 	}
 
 	return p.Conjur, nil

@@ -172,6 +172,13 @@ func (proxy *proxyService) Start() error {
 				return
 			}
 			go func() {
+				defer conn.Close()
+				defer func() {
+					if r := recover(); r != nil {
+						logger.Errorf("Recovered from panic in connection handler: %v", r)
+					}
+				}()
+
 				err := proxy.handleConnection(conn)
 
 				if err == nil {

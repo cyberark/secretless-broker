@@ -10,6 +10,14 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 - Nothing should go in this section, please add to the latest unreleased version
   (and update the corresponding date), or add a new version.
 
+## [2.0.1] - 2026-10-21
+
+### Security
+- Fixed remote unauthenticated denial-of-service via crafted MySQL server handshake
+  (CNJR-15510): added bounds checks in `UnpackHandshakeV10`, `GetPacketType`,
+  `UnpackErrResponse`, and `UnpackAuthRequestPubKeyResponse`; added panic recovery
+  in the TCP proxy connection goroutine.
+
 ## [2.0.0] - 2026-07-15
 
 ### Added

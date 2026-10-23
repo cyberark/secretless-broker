@@ -15,6 +15,7 @@ import (
 	plugin_v1 "github.com/cyberark/secretless-broker/internal/plugin/v1"
 	"github.com/cyberark/secretless-broker/internal/plugin/v1/testutils"
 	"github.com/cyberark/secretless-broker/internal/providers"
+	providererrors "github.com/cyberark/secretless-broker/internal/providers/errors"
 )
 
 // TestConjur_Provider tests the ability of the ConjurProvider to provide a Conjur accessToken
@@ -53,19 +54,68 @@ func TestConjur_Provider(t *testing.T) {
 		assert.NotNil(t, token["payload"])
 	})
 
-	t.Run("Reports an unknown value",
-		testutils.Reports(
-			provider,
-			"foobar",
-			"404 Not Found. CONJ00076E Variable dev:variable:foobar is empty or not found..",
-		),
-	)
+	t.Run("Reports an unknown value", func(t *testing.T) {
+		values, err := provider.GetValues("foobar")
+
+		require.NoError(t, err)
+		assert.Nil(t, values["foobar"].Value)
+		fetchErr := assertCredentialFetchError(t, values["foobar"].Error, providererrors.ErrCredentialMissing)
+		assert.Contains(t, fetchErr.Message, "'dev:variable:foobar' was not found")
+		assert.NotContains(t, fetchErr.Message, "CONJ00076E")
+	})
 
 	t.Run("Provides", func(t *testing.T) {
 		for _, testCase := range canProvideTestCases {
 			t.Run(testCase.Description, testutils.CanProvide(provider, testCase.ID, testCase.ExpectedValue))
 		}
 	})
+}
+
+// TestConjur_Provider_InvalidAPIKey tests that Conjur rejecting the API key is
+// reported as an authentication failure that does not reveal the key.
+func TestConjur_Provider_InvalidAPIKey(t *testing.T) {
+	const invalidAPIKey = "bad-key-bad-key"
+	t.Setenv("CONJUR_AUTHN_API_KEY", invalidAPIKey)
+
+	provider, err := providers.ProviderFactories["conjur"](plugin_v1.ProviderOptions{Name: "conjur"})
+	require.NoError(t, err)
+
+	for id, message := range map[string]string{
+		"db/password": "Conjur rejected the credentials of the Secretless identity",
+		"accessToken": "Conjur rejected the API key for login 'admin'",
+	} {
+		t.Run(id, func(t *testing.T) {
+			values, err := provider.GetValues(id)
+
+			require.NoError(t, err)
+			assert.Nil(t, values[id].Value)
+			fetchErr := assertCredentialFetchError(t, values[id].Error, providererrors.ErrAuthFailed)
+			assert.Contains(t, fetchErr.Message, message)
+			assert.Contains(t, fetchErr.Message, "CONJUR_AUTHN_API_KEY")
+			assert.NotContains(t, fetchErr.Error(), invalidAPIKey)
+		})
+	}
+}
+
+// assertCredentialFetchError asserts that err is a *CredentialFetchError from
+// the Conjur provider with the given code, and returns it. Being exactly that
+// type without Unwrap means no SDK or network error crossed the provider
+// boundary.
+func assertCredentialFetchError(
+	t *testing.T,
+	err error,
+	code providererrors.CredentialFetchCode,
+) *providererrors.CredentialFetchError {
+	t.Helper()
+
+	fetchErr, ok := err.(*providererrors.CredentialFetchError)
+	require.True(t, ok, "expected a *CredentialFetchError, got %T: %v", err, err)
+	assert.Equal(t, code, fetchErr.Code)
+	assert.Equal(t, "conjur", fetchErr.Provider)
+	_, unwraps := err.(interface{ Unwrap() error })
+	_, unwrapsMany := err.(interface{ Unwrap() []error })
+	assert.False(t, unwraps || unwrapsMany, "the error must not be unwrappable")
+	return fetchErr
 }
 
 // TestConjur_Provider_TokenFile tests that the Conjur provider authenticates with a

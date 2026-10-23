@@ -6,6 +6,16 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Security
+- Updated Go toolchain to 1.27.3 to address critical security vulnerability,
+  resolving CVE-2026-94448, CVE-2026-97030, CVE-2026-78659, CVE-2026-56857,
+  CVE-2026-56866, CVE-2026-97031, CVE-2026-94440, CVE-2026-78667, CVE-2026-78660,
+  CVE-2026-78669, CVE-2026-78663, CVE-2026-94439, CVE-2026-97032 in the Go
+  standard library.
+- Upgraded `golang.org/x/net` from v0.59.0 to v0.60.0, resolving CVE-2026-78659,
+  CVE-2026-78660, CVE-2026-78669, CVE-2026-78663, CVE-2026-97032 (HTTP/2 server
+  memory exhaustion, malformed framing, flow control, and HPACK encoder race).
+
 ### Changed
 - Nothing should go in this section, please add to the latest unreleased version
   (and update the corresponding date), or add a new version.

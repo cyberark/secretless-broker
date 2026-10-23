@@ -1,4 +1,4 @@
-FROM --platform=linux/amd64 golang:1.26-trixie
+FROM --platform=linux/amd64 golang:1.27-trixie
 
 # apt-get and system utilities
 RUN apt-get update && apt-get install -y --no-install-recommends \

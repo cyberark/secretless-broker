@@ -28,6 +28,7 @@ import (
 	"github.com/cyberark/conjur-api-go/conjurapi"
 	"github.com/cyberark/conjur-api-go/conjurapi/authn"
 	"github.com/cyberark/conjur-api-go/conjurapi/response"
+	"github.com/cyberark/conjur-api-go/conjurapi/storage"
 	"github.com/cyberark/conjur-authn-k8s-client/pkg/access_token"
 	plugin_v1 "github.com/cyberark/secretless-broker/internal/plugin/v1"
 	"github.com/cyberark/secretless-broker/internal/plugin/v1/testutils"
@@ -44,9 +45,24 @@ type mockConjurClient struct {
 	// retrieveErrs are returned, in turn, by RetrieveSecret before it succeeds.
 	retrieveErrs    []error
 	authenticateErr error
+	// refreshErrs are returned, in turn, by RefreshToken before it succeeds.
+	refreshErrs  []error
+	refreshCalls int
 	// variableIDs and loginPairs record the arguments of each call.
 	variableIDs []string
 	loginPairs  []authn.LoginPair
+}
+
+func (m *mockConjurClient) RefreshToken() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.refreshCalls++
+	if len(m.refreshErrs) > 0 {
+		err := m.refreshErrs[0]
+		m.refreshErrs = m.refreshErrs[1:]
+		return err
+	}
+	return nil
 }
 
 func (m *mockConjurClient) RetrieveSecret(variableID string) ([]byte, error) {
@@ -119,13 +135,15 @@ func (f *mockClientFactory) newClient(config conjurapi.Config, telemetry ...conj
 type mockStorageModeSetter struct {
 	calls atomic.Int32
 	order *callOrder
-	// onSet, when set, runs after each call.
+	// onSet, when set, runs on each call.
 	onSet func()
+	mode  conjurapi.CredentialStorageMode
 }
 
 func (s *mockStorageModeSetter) set(mode conjurapi.CredentialStorageMode) {
 	s.order.add(fmt.Sprintf("StorageModeSetter(%s)", mode))
 	s.calls.Add(1)
+	s.mode = mode
 	if s.onSet != nil {
 		s.onSet()
 	}
@@ -1293,4 +1311,747 @@ func Test_fetchAccessToken_Succeeds(t *testing.T) {
 	err := p.fetchAccessToken()
 	assert.NoError(t, err)
 	assert.True(t, m.called, "Authenticate should have been called")
+}
+
+// CT-02 (P2 token file) and CT-04 (P4 environment): the storage mode is set
+// once, before the configuration is loaded, and only on the first use.
+func TestProvider_LazyClientInit_ReadOnlyStorageBeforeLoadConfig(t *testing.T) {
+	const urlAfterSetter = "https://after-setter.example.com"
+	testCases := []struct {
+		description     string
+		env             map[string]string
+		storageDisabled bool
+	}{
+		{
+			description:     "CT-02 P2 token file",
+			env:             map[string]string{"CONJUR_AUTHN_TOKEN_FILE": "/run/conjur/access-token"},
+			storageDisabled: true,
+		},
+		{description: "CT-04 P4 environment"},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.description, func(t *testing.T) {
+			setTestEnv(t, testApplianceURL, tc.env)
+			// LoadConfig reads CONJUR_APPLIANCE_URL, so it ran after the setter if
+			// it sees the value the setter changed it to.
+			setter := &mockStorageModeSetter{onSet: func() { t.Setenv("CONJUR_APPLIANCE_URL", urlAfterSetter) }}
+			factory := &mockClientFactory{}
+			provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, factory.newClient, setter.set)
+			require.NoError(t, err)
+			assert.Equal(t, int32(0), setter.calls.Load(), "nothing is configured before the first use")
+
+			// The provider captures the token file path now, and newClient passes
+			// it on, whatever the environment says by the first use. The client
+			// factory here is a mock, so that it reaches NewClientFromTokenFile
+			// is checked with the real SDK by
+			// TestProviderFactory_DefaultClientFactoryUsesModeCredentials.
+			if tokenFile := tc.env["CONJUR_AUTHN_TOKEN_FILE"]; tokenFile != "" {
+				t.Setenv("CONJUR_AUTHN_TOKEN_FILE", "/run/conjur/changed-token")
+				assert.Equal(t, tokenFile, provider.tokenFile)
+			}
+
+			for range 2 {
+				_, err = provider.GetValue("db/password")
+				require.NoError(t, err)
+			}
+
+			assert.Equal(t, int32(1), setter.calls.Load())
+			assert.Equal(t, conjurapi.CredentialStorageModeReadOnly, setter.mode)
+			assert.Equal(t, urlAfterSetter, factory.gotConfig.ApplianceURL)
+			assert.Equal(t, conjurapi.CredentialStorageModeReadOnly, factory.gotConfig.CredentialStorageMode)
+			assert.Equal(t, tc.storageDisabled, factory.gotConfig.CredentialStorage == conjurapi.CredentialStorageNone)
+		})
+	}
+}
+
+// The SDK's storage mode setter writes package-level variables that LoadConfig
+// reads, without a lock, so Providers that load their configuration at the same
+// time must not interleave the two. Each setter here changes what LoadConfig
+// reads, then waits, so an interleaved Provider would load another's value.
+func TestProvider_loadConfig_SerializedAcrossProviders(t *testing.T) {
+	const providers = 4
+	setTestEnv(t, testApplianceURL, nil)
+
+	urls := make([]string, providers)
+	configs := make([]*Provider, providers)
+	for i := range configs {
+		url := fmt.Sprintf("https://conjur-%d.example.com", i)
+		urls[i] = url
+		setter := func(conjurapi.CredentialStorageMode) {
+			os.Setenv("CONJUR_APPLIANCE_URL", url)
+			time.Sleep(20 * time.Millisecond)
+		}
+		configs[i] = &Provider{mode: authnModeEnvironment, storageModeSetter: setter}
+	}
+
+	var wg sync.WaitGroup
+	for _, provider := range configs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			assert.NoError(t, provider.loadConfig())
+		}()
+	}
+	wg.Wait()
+
+	for i, provider := range configs {
+		assert.Equal(t, urls[i], provider.Config.ApplianceURL, "provider %d loaded another provider's configuration", i)
+	}
+}
+
+// The test above fakes the setter. This one uses the SDK's, which writes the
+// default storage mode to package-level variables that LoadConfig reads, with
+// no lock of its own. The race detector reports providers that load their
+// configuration at the same time unless the pair is serialized (FF-7).
+func TestProvider_setStorageModeAndLoadConfig_RealSDKSerializedAcrossProviders(t *testing.T) {
+	const providers, loads = 8, 25
+	setTestEnv(t, testApplianceURL, nil)
+	t.Setenv("CONJUR_CREDENTIAL_STORAGE_MODE", "")
+	require.NoError(t, os.Unsetenv("CONJUR_CREDENTIAL_STORAGE_MODE"))
+	// The SDK default is a package-level variable: put it back to the SDK's own
+	// default, read-write.
+	t.Cleanup(func() { conjurapi.WithDefaultCredentialStorageMode(conjurapi.CredentialStorageModeReadWrite) })
+
+	var wg sync.WaitGroup
+	for i := 0; i < providers; i++ {
+		provider := &Provider{storageModeSetter: conjurapi.WithDefaultCredentialStorageMode}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < loads; j++ {
+				config, err := provider.setStorageModeAndLoadConfig()
+				// require must not be called off the test goroutine.
+				if assert.NoError(t, err) {
+					assert.Equal(t, conjurapi.CredentialStorageModeReadOnly, config.CredentialStorageMode)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// LoadConfig doesn't fail for a missing ~/.conjurrc, so an incomplete
+// configuration fails when the client is constructed. It is the operator's
+// configuration to fix, not a session to log in to.
+func TestProvider_EnvironmentMode_IncompleteConfiguration_IsConfigInvalid(t *testing.T) {
+	testCases := []struct {
+		description string
+		env         map[string]string
+	}{
+		{"no .conjurrc and no CONJUR_* settings", map[string]string{"CONJUR_APPLIANCE_URL": "", "CONJUR_ACCOUNT": ""}},
+		{"no appliance URL", map[string]string{"CONJUR_APPLIANCE_URL": ""}},
+		{"no account", map[string]string{"CONJUR_ACCOUNT": ""}},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.description, func(t *testing.T) {
+			setTestEnv(t, testApplianceURL, tc.env)
+			t.Setenv("HOME", t.TempDir())
+			logs := captureLog(t)
+			factory := &mockClientFactory{}
+			provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, factory.newClient, (&mockStorageModeSetter{}).set)
+			require.NoError(t, err)
+
+			_, err = provider.GetValue("db/password")
+
+			assertCredentialFetchError(t, err, providererrors.ErrConfigInvalid, "CONJUR_APPLIANCE_URL")
+			assert.NotContains(t, err.Error(), "login", "logging in can't fix the configuration")
+			assert.Zero(t, factory.calls.Load(), "no client is constructed from an invalid configuration")
+			assert.Contains(t, logs.String(), "configuration is invalid", "the cause is logged")
+		})
+	}
+}
+
+// The environment can set the credential storage mode, and that wins over the
+// default the provider sets, so the provider sets the mode on the loaded
+// configuration too: it must never write or refresh stored credentials.
+func TestProvider_loadConfig_ReadOnlyWhateverTheEnvironmentSays(t *testing.T) {
+	for _, mode := range []authnMode{authnModeAPIKey, authnModeTokenFile, authnModeK8s, authnModeEnvironment} {
+		t.Run(string(mode), func(t *testing.T) {
+			setTestEnv(t, testApplianceURL, map[string]string{"CONJUR_CREDENTIAL_STORAGE_MODE": string(conjurapi.CredentialStorageModeReadWrite)})
+			provider := &Provider{mode: mode, storageModeSetter: (&mockStorageModeSetter{}).set}
+
+			require.NoError(t, provider.loadConfig())
+
+			assert.Equal(t, conjurapi.CredentialStorageModeReadOnly, provider.Config.CredentialStorageMode)
+		})
+	}
+}
+
+// Only the environment mode reads stored credentials. Opening file storage
+// makes the SDK create an empty ~/.netrc, which the other modes must not do:
+// their pods may have a read-only file system.
+func TestProvider_loadConfig_DisablesCredentialStorageOutsideEnvironmentMode(t *testing.T) {
+	for _, mode := range []authnMode{authnModeAPIKey, authnModeTokenFile, authnModeK8s, authnModeEnvironment} {
+		t.Run(string(mode), func(t *testing.T) {
+			setTestEnv(t, testApplianceURL, nil)
+			provider := &Provider{mode: mode, storageModeSetter: (&mockStorageModeSetter{}).set}
+
+			require.NoError(t, provider.loadConfig())
+
+			assert.Equal(t, conjurapi.CredentialStorageModeReadOnly, provider.Config.CredentialStorageMode)
+			assert.Equal(t, mode != authnModeEnvironment, provider.Config.CredentialStorage == conjurapi.CredentialStorageNone)
+		})
+	}
+}
+
+func TestProvider_NonEnvironmentModesDoNotCreateNetrc(t *testing.T) {
+	testCases := map[string]map[string]string{
+		"P1 API key":    {"CONJUR_AUTHN_LOGIN": "admin", "CONJUR_AUTHN_API_KEY": "api-key"},
+		"P2 token file": {"CONJUR_AUTHN_TOKEN_FILE": writeAccessTokenFile(t, "token-file")},
+	}
+
+	for description, env := range testCases {
+		t.Run(description, func(t *testing.T) {
+			home := t.TempDir()
+			setTestEnv(t, testApplianceURL, env)
+			t.Setenv("HOME", home)
+			t.Setenv("CONJUR_CREDENTIAL_STORAGE", conjurapi.CredentialStorageFile)
+			provider, err := ProviderFactory(plugin_v1.ProviderOptions{Name: "conjur"})
+			require.NoError(t, err)
+
+			_, err = provider.(*Provider).conjurClient()
+
+			require.NoError(t, err)
+			assert.NoFileExists(t, filepath.Join(home, ".netrc"))
+		})
+	}
+}
+
+// A token, JWT or certificate set in the environment is used instead of a
+// stored session, so the environment mode must not open credential storage for
+// it: the SDK would create ~/.netrc, which fails on a read-only home.
+func TestProvider_EnvironmentMode_ExplicitCredentialsDoNotOpenStorage(t *testing.T) {
+	jwtFile := filepath.Join(t.TempDir(), "jwt")
+	require.NoError(t, os.WriteFile(jwtFile, []byte("header.payload.signature"), 0600))
+
+	testCases := map[string]map[string]string{
+		"CONJUR_AUTHN_TOKEN": {"CONJUR_AUTHN_TOKEN": string(accessToken(t, "host/agent"))},
+		"CONJUR_AUTHN_JWT_SERVICE_ID": {
+			"CONJUR_AUTHN_JWT_SERVICE_ID": "k8s",
+			"JWT_TOKEN_PATH":              jwtFile,
+		},
+	}
+
+	for description, env := range testCases {
+		for _, readOnly := range []bool{false, true} {
+			name := description + map[bool]string{false: " / writable HOME", true: " / read-only HOME"}[readOnly]
+			t.Run(name, func(t *testing.T) {
+				home := t.TempDir()
+				setTestEnv(t, testApplianceURL, env)
+				t.Setenv("HOME", home)
+				t.Setenv("CONJUR_CREDENTIAL_STORAGE", conjurapi.CredentialStorageFile)
+				if readOnly {
+					require.NoError(t, os.Chmod(home, 0500))
+					t.Cleanup(func() { _ = os.Chmod(home, 0700) })
+				}
+				provider, err := ProviderFactory(plugin_v1.ProviderOptions{Name: "conjur"})
+				require.NoError(t, err)
+
+				_, err = provider.(*Provider).conjurClient()
+
+				require.NoError(t, err)
+				assert.Equal(t, authnModeEnvironment, provider.(*Provider).mode)
+				assert.NoFileExists(t, filepath.Join(home, ".netrc"))
+			})
+		}
+	}
+}
+
+func TestReadsStoredCredentials(t *testing.T) {
+	jwtFile := filepath.Join(t.TempDir(), "jwt")
+	testCases := []struct {
+		description string
+		env         map[string]string
+		config      conjurapi.Config
+		want        bool
+	}{
+		{"nothing set", nil, conjurapi.Config{}, true},
+		{"oidc", nil, conjurapi.Config{AuthnType: "oidc"}, true},
+		{"cloud", nil, conjurapi.Config{AuthnType: conjurapi.AuthnTypeCloud}, true},
+		{"token", map[string]string{"CONJUR_AUTHN_TOKEN": "token"}, conjurapi.Config{}, false},
+		{"JWT service ID", map[string]string{"CONJUR_AUTHN_JWT_SERVICE_ID": "k8s"}, conjurapi.Config{}, false},
+		{"JWT file", nil, conjurapi.Config{JWTFilePath: jwtFile}, false},
+		{"cert", nil, conjurapi.Config{AuthnType: "cert"}, false},
+		{"iam", nil, conjurapi.Config{AuthnType: "iam"}, false},
+		{"azure", nil, conjurapi.Config{AuthnType: "azure"}, false},
+		{"gcp", nil, conjurapi.Config{AuthnType: "gcp"}, false},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.description, func(t *testing.T) {
+			t.Setenv("CONJUR_AUTHN_TOKEN", "")
+			t.Setenv("CONJUR_AUTHN_JWT_SERVICE_ID", "")
+			for name, value := range tc.env {
+				t.Setenv(name, value)
+			}
+
+			assert.Equal(t, tc.want, readsStoredCredentials(tc.config))
+		})
+	}
+}
+
+func TestProvider_EnvironmentMode_NoSession_RecoversAfterLogin(t *testing.T) {
+	setTestEnv(t, testApplianceURL, nil)
+	factory := &mockClientFactory{failFirstCall: true}
+	provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, factory.newClient, (&mockStorageModeSetter{}).set)
+	require.NoError(t, err)
+
+	values, err := provider.GetValues("db/password")
+
+	require.NoError(t, err)
+	assertCredentialFetchError(t, values["db/password"].Error, providererrors.ErrAuthFailed, "run `conjur login`")
+	assert.NotContains(t, values["db/password"].Error.Error(), "conjur unreachable",
+		"the SDK error must not cross the provider boundary")
+
+	// The operator runs `conjur login`; the next request retries without a
+	// restart.
+	values, err = provider.GetValues("db/password")
+
+	require.NoError(t, err)
+	assert.NoError(t, values["db/password"].Error)
+	assert.Equal(t, []byte("s3cr3t"), values["db/password"].Value)
+	assert.Equal(t, int32(2), factory.calls.Load())
+}
+
+func TestProvider_EnvironmentMode_SessionRejected_RecoversAfterLogin(t *testing.T) {
+	rejection := &response.ConjurError{Code: http.StatusUnauthorized, Message: "Unauthorized"}
+	provider, factory := newEnvironmentModeProvider(t, &mockConjurClient{retrieveErrs: []error{rejection}})
+
+	_, err := provider.GetValue("db/password")
+
+	assertCredentialFetchError(t, err, providererrors.ErrAuthFailed, "run `conjur login`")
+
+	// The client may hold credentials read when it was constructed, so it is
+	// discarded: the next request constructs a client again, which reads
+	// the session stored by the next `conjur login`.
+	value, err := provider.GetValue("db/password")
+
+	require.NoError(t, err)
+	assert.Equal(t, []byte("s3cr3t"), value)
+	assert.Equal(t, int32(2), factory.calls.Load())
+}
+
+// Until the operator logs in, every request is told so, and builds a client
+// again, rather than the provider giving up or serving from the rejected one.
+func TestProvider_EnvironmentMode_SessionStillRejected_ReportedOnEachRequest(t *testing.T) {
+	rejection := &response.ConjurError{Code: http.StatusUnauthorized, Message: "Unauthorized"}
+	provider, factory := newEnvironmentModeProvider(t, &mockConjurClient{retrieveErrs: []error{rejection, rejection, rejection}})
+
+	for range 3 {
+		_, err := provider.GetValue("db/password")
+		assertCredentialFetchError(t, err, providererrors.ErrAuthFailed, "run `conjur login`")
+	}
+
+	value, err := provider.GetValue("db/password")
+
+	require.NoError(t, err)
+	assert.Equal(t, []byte("s3cr3t"), value)
+	assert.Equal(t, int32(4), factory.calls.Load(), "a client is built again after each rejection")
+}
+
+func newEnvironmentModeProvider(t *testing.T, client *mockConjurClient) (*Provider, *mockClientFactory) {
+	t.Helper()
+	setTestEnv(t, testApplianceURL, nil)
+	factory := &mockClientFactory{client: client}
+	provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, factory.newClient, (&mockStorageModeSetter{}).set)
+	require.NoError(t, err)
+	return provider, factory
+}
+
+// RetrieveSecret reports a failed refresh of an expired stored OIDC session as a
+// 400, which can't be told from a bad request by its status. The refresh is
+// attempted again after a 400, and when Conjur rejects that too, the 400 was
+// about the session.
+func TestProvider_EnvironmentMode_FailedTokenRefresh_RecoversAfterLogin(t *testing.T) {
+	refreshErr := &response.ConjurError{Code: http.StatusBadRequest, Message: "Bad Request"}
+	for _, rejection := range []*response.ConjurError{
+		refreshErr,
+		{Code: http.StatusUnauthorized, Message: "Unauthorized"},
+	} {
+		t.Run(fmt.Sprintf("refresh answered %d", rejection.Code), func(t *testing.T) {
+			client := &mockConjurClient{retrieveErrs: []error{refreshErr}, refreshErrs: []error{rejection}}
+			provider, factory := newEnvironmentModeProvider(t, client)
+
+			_, err := provider.GetValue("db/password")
+
+			assertCredentialFetchError(t, err, providererrors.ErrAuthFailed, "run `conjur login`")
+			assert.NotContains(t, err.Error(), "Bad Request", "the SDK error must not cross the provider boundary")
+			assert.Equal(t, 1, client.refreshCalls)
+
+			// The next request constructs a client again and succeeds.
+			value, err := provider.GetValue("db/password")
+
+			require.NoError(t, err)
+			assert.Equal(t, []byte("s3cr3t"), value)
+			assert.Equal(t, int32(2), factory.calls.Load())
+		})
+	}
+}
+
+// A 400 the refresh doesn't explain isn't about the session, so it is returned as
+// it is, and the client is kept: the refresh succeeds, so the request was bad, or
+// it fails for a reason that says nothing about the session (Conjur unreachable
+// or answering 5xx, a failure inside the SDK).
+func TestProvider_EnvironmentMode_BadRequest_NotMappedToSession(t *testing.T) {
+	testCases := []struct {
+		description string
+		refreshErr  error
+	}{
+		{"refresh succeeds", nil},
+		{"refresh cannot reach Conjur", &url.Error{Op: "Post", URL: testApplianceURL, Err: errors.New("connection refused")}},
+		{"refresh answered 503", &response.ConjurError{Code: http.StatusServiceUnavailable}},
+		{"refresh failed inside the SDK", errors.New("authenticator not initialized")},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.description, func(t *testing.T) {
+			badRequest := &response.ConjurError{Code: http.StatusBadRequest, Message: "Bad Request"}
+			client := &mockConjurClient{retrieveErrs: []error{badRequest}}
+			if tc.refreshErr != nil {
+				client.refreshErrs = []error{tc.refreshErr}
+			}
+			provider, factory := newEnvironmentModeProvider(t, client)
+
+			_, err := provider.GetValue("db/password")
+
+			assertCredentialFetchError(t, err, providererrors.ErrRetrieveFailed, "unexpected response")
+			assert.NotContains(t, err.Error(), "conjur login", "must not be reported as a session failure")
+			assert.Equal(t, 1, client.refreshCalls)
+
+			_, err = provider.GetValue("db/password")
+			require.NoError(t, err)
+			assert.Equal(t, int32(1), factory.calls.Load(), "the client is kept")
+		})
+	}
+}
+
+// A request that succeeds, or fails for a reason other than a 400, reads the
+// stored session once, in RetrieveSecret, rather than again to refresh it.
+func TestProvider_GetValue_RefreshesTokenOnlyAfterBadRequest(t *testing.T) {
+	testCases := []struct {
+		description string
+		env         map[string]string
+		retrieveErr error
+	}{
+		{"P4 success", nil, nil},
+		{"P4 401", nil, &response.ConjurError{Code: http.StatusUnauthorized}},
+		{"P4 403", nil, &response.ConjurError{Code: http.StatusForbidden}},
+		{"P4 404", nil, &response.ConjurError{Code: http.StatusNotFound}},
+		{"P1 400", map[string]string{"CONJUR_AUTHN_LOGIN": "admin", "CONJUR_AUTHN_API_KEY": "api-key"}, &response.ConjurError{Code: http.StatusBadRequest}},
+		{"P2 400", map[string]string{"CONJUR_AUTHN_TOKEN_FILE": "/run/conjur/access-token"}, &response.ConjurError{Code: http.StatusBadRequest}},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.description, func(t *testing.T) {
+			setTestEnv(t, testApplianceURL, tc.env)
+			client := &mockConjurClient{}
+			if tc.retrieveErr != nil {
+				client.retrieveErrs = []error{tc.retrieveErr}
+			}
+			factory := &mockClientFactory{client: client}
+			provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, factory.newClient, (&mockStorageModeSetter{}).set)
+			require.NoError(t, err)
+
+			_, _ = provider.GetValue("db/password")
+
+			assert.Zero(t, client.refreshCalls)
+		})
+	}
+}
+
+// expiredAccessToken returns a copy of the access token that says it was issued
+// an hour ago, so that the SDK considers it expired and refreshes it.
+func expiredAccessToken(t *testing.T, token []byte) []byte {
+	t.Helper()
+
+	var fields map[string]string
+	require.NoError(t, json.Unmarshal(token, &fields))
+	payload, err := base64.StdEncoding.DecodeString(fields["payload"])
+	require.NoError(t, err)
+	var claims map[string]any
+	require.NoError(t, json.Unmarshal(payload, &claims))
+	claims["iat"] = time.Now().Add(-time.Hour).Unix()
+	delete(claims, "exp")
+	payload, err = json.Marshal(claims)
+	require.NoError(t, err)
+	fields["payload"] = base64.StdEncoding.EncodeToString(payload)
+	expired, err := json.Marshal(fields)
+	require.NoError(t, err)
+	return expired
+}
+
+// newStoredSessionProvider builds a P4 provider with the real SDK against
+// applianceURL, with a .conjurrc that ends with conjurrcExtra and file storage
+// in a temporary HOME, which it returns.
+func newStoredSessionProvider(t *testing.T, applianceURL, conjurrcExtra string) (plugin_v1.Provider, string) {
+	t.Helper()
+
+	home := t.TempDir()
+	setTestEnv(t, applianceURL, nil)
+	t.Setenv("HOME", home)
+	conjurrc := filepath.Join(home, ".conjurrc")
+	conjurrcContent := fmt.Sprintf("appliance_url: %s\naccount: dev\n%s", applianceURL, conjurrcExtra)
+	require.NoError(t, os.WriteFile(conjurrc, []byte(conjurrcContent), 0600))
+	t.Setenv("CONJURRC", conjurrc)
+	t.Setenv("CONJUR_CREDENTIAL_STORAGE", conjurapi.CredentialStorageFile)
+	for _, name := range []string{"CONJUR_AUTHN_TYPE", "CONJUR_SERVICE_ID", "CONJUR_CREDENTIAL_STORAGE_MODE", "CONJUR_NETRC_PATH"} {
+		t.Setenv(name, "")
+		require.NoError(t, os.Unsetenv(name))
+	}
+
+	provider, err := ProviderFactory(plugin_v1.ProviderOptions{Name: "conjur"})
+	require.NoError(t, err)
+	return provider, home
+}
+
+const oidcConjurrc = "authn_type: oidc\nservice_id: idp\n"
+
+// The mock-based tests return the errors the SDK is believed to produce. This
+// one uses the real SDK, with a stored OIDC session, against a server that
+// answers like Conjur's OIDC authenticator does for a refresh: 400, because the
+// SDK replays an empty authorization code. IT-02 does the same against Conjur.
+func TestProvider_EnvironmentMode_StoredOIDCSessionExpires_RealSDK(t *testing.T) {
+	var refreshes atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/authn-oidc/idp/dev/authenticate":
+			refreshes.Add(1)
+			http.Error(w, "CONJ00009E Field 'code' is missing or empty in request body", http.StatusBadRequest)
+		case strings.HasPrefix(r.URL.Path, "/secrets/dev/variable/"):
+			w.Write([]byte("s3cr3t"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	provider, home := newStoredSessionProvider(t, server.URL, oidcConjurrc)
+	netrc, err := storage.NewNetrcStorageProvider(filepath.Join(home, ".netrc"), server.URL+"/authn-oidc/idp")
+	require.NoError(t, err)
+	token := accessToken(t, "alice")
+	require.NoError(t, netrc.StoreAuthnToken(token))
+
+	t.Run("Provides with a valid stored session", testutils.CanProvide(provider, "db/password", "s3cr3t"))
+	assert.Zero(t, refreshes.Load(), "a valid token is not refreshed")
+
+	require.NoError(t, netrc.StoreAuthnToken(expiredAccessToken(t, token)))
+
+	values, err := provider.GetValues("db/password")
+
+	require.NoError(t, err)
+	assertCredentialFetchError(t, values["db/password"].Error, providererrors.ErrAuthFailed, "run `conjur login`")
+	assert.Positive(t, refreshes.Load(), "the SDK tried to refresh the expired token")
+
+	require.NoError(t, netrc.StoreAuthnToken(token))
+	t.Run("Provides again after conjur login", testutils.CanProvide(provider, "db/password", "s3cr3t"))
+}
+
+// A 400 is put down to an expired session only if refreshing the token fails
+// again. This pins the SDK behaviour that relies on: with a valid stored OIDC
+// session, RefreshToken does nothing, so a real bad request is not mistaken for
+// an expired session.
+func TestProvider_EnvironmentMode_ValidStoredOIDCSession_VariableErrors_RealSDK(t *testing.T) {
+	for _, status := range []int{http.StatusBadRequest, http.StatusForbidden} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var refreshes, retrievals atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/authn-oidc/idp/dev/authenticate":
+					refreshes.Add(1)
+					http.Error(w, "CONJ00009E Field 'code' is missing or empty in request body", http.StatusBadRequest)
+				case strings.HasPrefix(r.URL.Path, "/secrets/dev/variable/"):
+					retrievals.Add(1)
+					http.Error(w, "variable error", status)
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+
+			provider, home := newStoredSessionProvider(t, server.URL, oidcConjurrc)
+			netrc, err := storage.NewNetrcStorageProvider(filepath.Join(home, ".netrc"), server.URL+"/authn-oidc/idp")
+			require.NoError(t, err)
+			require.NoError(t, netrc.StoreAuthnToken(accessToken(t, "alice")))
+
+			for i := 0; i < 2; i++ {
+				_, err := provider.(*Provider).GetValue("db/password")
+
+				wantMessage := map[int]string{
+					http.StatusBadRequest: "unexpected response",
+					http.StatusForbidden:  "denied access",
+				}[status]
+				assertCredentialFetchError(t, err, providererrors.ErrRetrieveFailed, wantMessage)
+				assert.NotContains(t, err.Error(), "conjur login", "must not be reported as a session failure")
+				assert.NotContains(t, err.Error(), "variable error", "the SDK error must not cross the provider boundary")
+			}
+			assert.Zero(t, refreshes.Load(), "a valid session is not refreshed")
+			assert.Equal(t, int32(2), retrievals.Load())
+		})
+	}
+}
+
+// A stored API key is read once, when the client is built, so after `conjur
+// login` stores a new one, the client Conjur rejected must be discarded for the
+// next request to use it. With a stored OIDC session the SDK re-reads the token
+// on every request, so only this test fails without the discard.
+func TestProvider_EnvironmentMode_StoredAPIKeyRotated_RealSDK(t *testing.T) {
+	token := accessToken(t, "alice")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/authn/dev/"):
+			apiKey, err := io.ReadAll(r.Body)
+			if err != nil || string(apiKey) != "new-api-key" {
+				http.Error(w, "Unauthorized", http.StatusUnauthorized)
+				return
+			}
+			w.Write(token)
+		case strings.HasPrefix(r.URL.Path, "/secrets/dev/variable/"):
+			w.Write([]byte("s3cr3t"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	provider, home := newStoredSessionProvider(t, server.URL, "")
+	netrc, err := storage.NewNetrcStorageProvider(filepath.Join(home, ".netrc"), server.URL+"/authn")
+	require.NoError(t, err)
+	require.NoError(t, netrc.StoreCredentials("alice", "old-api-key"))
+
+	values, err := provider.GetValues("db/password")
+
+	require.NoError(t, err)
+	assertCredentialFetchError(t, values["db/password"].Error, providererrors.ErrAuthFailed, "run `conjur login`")
+
+	require.NoError(t, netrc.StoreCredentials("alice", "new-api-key"))
+	t.Run("Provides with the new API key after conjur login", testutils.CanProvide(provider, "db/password", "s3cr3t"))
+}
+
+// A missing appliance URL is a configuration error in every mode, not an SDK
+// error from the client constructor.
+func TestProvider_GetValue_ConfigInvalidInEveryMode(t *testing.T) {
+	testCases := map[string]map[string]string{
+		"P1": {"CONJUR_AUTHN_LOGIN": "admin", "CONJUR_AUTHN_API_KEY": "api-key"},
+		"P2": {"CONJUR_AUTHN_TOKEN_FILE": "/run/conjur/access-token"},
+		"P4": nil,
+	}
+
+	for description, env := range testCases {
+		t.Run(description, func(t *testing.T) {
+			setTestEnv(t, "", env)
+			factory := &mockClientFactory{}
+			provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, factory.newClient, (&mockStorageModeSetter{}).set)
+			require.NoError(t, err)
+
+			_, err = provider.GetValue("db/password")
+
+			assertCredentialFetchError(t, err, providererrors.ErrConfigInvalid, "CONJUR_APPLIANCE_URL")
+			assert.NotContains(t, err.Error(), "Must specify")
+			assert.Zero(t, factory.calls.Load())
+		})
+	}
+}
+
+func TestProvider_discardClient_KeepsReplacedClient(t *testing.T) {
+	stale, current := &mockConjurClient{}, &mockConjurClient{}
+	provider := &Provider{Conjur: current}
+
+	provider.discardClient(stale)
+
+	assert.Same(t, current, provider.Conjur)
+
+	provider.discardClient(current)
+
+	assert.Nil(t, provider.Conjur)
+}
+
+// A rejected session discards the client, so concurrent requests rebuild it,
+// and so reload the configuration, while others read the account from it.
+func TestProvider_GetValue_ConcurrentSessionRejections(t *testing.T) {
+	const requests, iterations = 8, 50
+	setTestEnv(t, testApplianceURL, nil)
+	rejection := &response.ConjurError{Code: http.StatusUnauthorized, Message: "Unauthorized"}
+	// Every client Conjur rejects once.
+	factory := func(conjurapi.Config, ...conjurapi.Telemetry) (ConjurClient, error) {
+		return &mockConjurClient{retrieveErrs: []error{rejection}}, nil
+	}
+	provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, factory, (&mockStorageModeSetter{}).set)
+	require.NoError(t, err)
+
+	// require must not be called off the test goroutine, so the goroutines only
+	// use assert and count the outcomes.
+	var rejected, provided atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < requests; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < iterations; j++ {
+				value, err := provider.GetValue("db/password")
+				if err == nil {
+					assert.Equal(t, []byte("s3cr3t"), value)
+					provided.Add(1)
+					continue
+				}
+				var fetchErr *providererrors.CredentialFetchError
+				if assert.True(t, errors.As(err, &fetchErr), "expected a *CredentialFetchError, got %v", err) {
+					assert.Equal(t, providererrors.ErrAuthFailed, fetchErr.Code)
+					assert.Contains(t, fetchErr.Message, "run `conjur login`")
+				}
+				rejected.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+
+	assert.Equal(t, int32(requests*iterations), rejected.Load()+provided.Load())
+	assert.Positive(t, rejected.Load(), "a rejection must have been reported")
+	assert.Positive(t, provided.Load(), "a request must have succeeded on a replacement client")
+}
+
+// The default storage mode is a package-level variable in the SDK, so it is put
+// back to the SDK's own default, read-write, when the test is done.
+func TestProviderFactory_SetsSDKDefaultStorageModeReadOnly(t *testing.T) {
+	setTestEnv(t, testApplianceURL, nil)
+	t.Setenv("CONJUR_CREDENTIAL_STORAGE_MODE", "")
+	require.NoError(t, os.Unsetenv("CONJUR_CREDENTIAL_STORAGE_MODE"))
+	t.Cleanup(func() { conjurapi.WithDefaultCredentialStorageMode(conjurapi.CredentialStorageModeReadWrite) })
+	conjurapi.WithDefaultCredentialStorageMode(conjurapi.CredentialStorageModeReadWrite)
+
+	provider, err := ProviderFactory(plugin_v1.ProviderOptions{Name: "conjur"})
+	require.NoError(t, err)
+
+	// Before the first request nothing has set the default.
+	config, err := conjurapi.LoadConfig()
+	require.NoError(t, err)
+	assert.Equal(t, conjurapi.CredentialStorageModeReadWrite, config.CredentialStorageMode)
+
+	// This is the SDK's own resolution of the mode, before loadConfig overrides it.
+	config, err = provider.(*Provider).setStorageModeAndLoadConfig()
+	require.NoError(t, err)
+	assert.Equal(t, conjurapi.CredentialStorageModeReadOnly, config.CredentialStorageMode)
+}
+
+// Like the stored-session test above, but `conjur login` was never run: there
+// is an OIDC .conjurrc and no ~/.netrc entry.
+func TestProvider_EnvironmentMode_NoStoredOIDCSession_RealSDK(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer server.Close()
+
+	provider, _ := newStoredSessionProvider(t, server.URL, oidcConjurrc)
+
+	values, err := provider.GetValues("db/password")
+
+	require.NoError(t, err)
+	assertCredentialFetchError(t, values["db/password"].Error, providererrors.ErrAuthFailed, "conjur login")
+	message := values["db/password"].Error.Error()
+	assert.NotContains(t, message, "No valid OIDC token found", "the SDK error must not cross the provider boundary")
+	assert.NotContains(t, message, "OIDC")
+	assert.Zero(t, requests.Load(), "no session means no request to Conjur")
 }

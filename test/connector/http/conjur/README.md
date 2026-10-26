@@ -7,6 +7,7 @@ These instructions show how to develop the Conjur Handler and Provider on you lo
 First you'll need a Conjur server. It's easy to bring one up using the provided `docker-compose.yml`:
 
 ```sh-session
+$ export CONJUR_DATA_KEY=$(docker run --rm cyberark/conjur data-key generate)
 $ docker compose up -d conjur
 ```
 

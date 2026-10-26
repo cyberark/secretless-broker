@@ -1,0 +1,30 @@
+- !user alice
+
+- !variable db/password
+
+- !permit
+  role: !user alice
+  privileges: [ read, execute ]
+  resource: !variable db/password
+
+# The OIDC authenticator behind `conjur login`. The identity provider is the
+# keycloak service; the test sets the variables.
+- !policy
+  id: conjur/authn-oidc/idp
+  body:
+    - !webservice
+    - !variable provider-uri
+    - !variable client-id
+    - !variable client-secret
+    - !variable claim-mapping
+    - !variable redirect-uri
+    - !variable token-ttl
+    - !group users
+    - !permit
+      role: !group users
+      privilege: [ read, authenticate ]
+      resource: !webservice
+
+- !grant
+  role: !group conjur/authn-oidc/idp/users
+  member: !user alice

@@ -10,7 +10,7 @@ services:
     command: server -a dev -f /work/conjur.yml
     environment:
       DATABASE_URL: postgres://postgres:SuperSecure@pg/postgres
-      CONJUR_DATA_KEY: 'WMfApcDBtocRWV+ZSUP3Tjr5XNU+Z2FdBb6BEezejIs='
+      CONJUR_DATA_KEY: ${CONJUR_DATA_KEY:-} # exported by ./start
       RAILS_ENV: development
     ports:
       - 80

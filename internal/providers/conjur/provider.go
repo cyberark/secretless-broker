@@ -45,6 +45,7 @@ const (
 // ConjurClient is the subset of *conjurapi.Client used by the provider.
 type ConjurClient interface {
 	RetrieveSecret(variableID string) ([]byte, error)
+	RefreshToken() error
 	Authenticate(loginPair authn.LoginPair) ([]byte, error)
 }
 
@@ -121,8 +122,8 @@ func (p *Provider) newClient(config conjurapi.Config, telemetry ...conjurapi.Tel
 //     environment and any stored credentials
 //
 // The mode is selected in the order above. The Conjur configuration is loaded
-// and the client constructed on the first GetValue call, so no network calls
-// are made here.
+// and the client constructed on the first GetValue call, so no network calls and
+// no credential storage reads are made here.
 func ProviderFactory(options plugin_v1.ProviderOptions) (plugin_v1.Provider, error) {
 	provider, err := newProvider(options, nil, conjurapi.WithDefaultCredentialStorageMode)
 	if err != nil {
@@ -180,7 +181,8 @@ func newProvider(
 			return nil, err
 		}
 	case authnModeEnvironment:
-		log.Printf("Info: Conjur provider using environment-based authentication")
+		log.Printf("Info: Conjur provider using environment-based authentication, " +
+			"including credentials stored by `conjur login`")
 	}
 
 	return provider, nil
@@ -234,25 +236,25 @@ func (p *Provider) GetValues(ids ...string) (map[string]plugin_v1.ProviderRespon
 func (p *Provider) GetValue(id string) ([]byte, error) {
 	if id == "accessToken" {
 		if p.Username != "" && p.APIKey != "" {
-			client, err := p.conjurClient()
+			session, err := p.conjurClient()
 			if err != nil {
 				return nil, err
 			}
 			// TODO: Use a cached access token from the client, once it's exposed
-			token, err := client.Authenticate(authn.LoginPair{
+			token, err := session.client.Authenticate(authn.LoginPair{
 				Login:  p.Username,
 				APIKey: p.APIKey,
 			})
 			if err != nil {
 				log.Printf("WARN: Conjur provider could not authenticate '%s': %s", p.Username, err)
-				return nil, newAuthenticateError(p.Username, p.Config.ApplianceURL, err)
+				return nil, newAuthenticateError(p.Username, session.config.ApplianceURL, err)
 			}
 			return token, nil
 		}
 		return nil, newAccessTokenUnsupportedError()
 	}
 
-	client, err := p.conjurClient()
+	session, err := p.conjurClient()
 	if err != nil {
 		return nil, err
 	}
@@ -260,23 +262,65 @@ func (p *Provider) GetValue(id string) ([]byte, error) {
 	tokens := strings.SplitN(id, ":", 3)
 	switch len(tokens) {
 	case 1:
-		tokens = []string{p.Config.Account, "variable", tokens[0]}
+		tokens = []string{session.config.Account, "variable", tokens[0]}
 	case 2:
-		tokens = []string{p.Config.Account, tokens[0], tokens[1]}
+		tokens = []string{session.config.Account, tokens[0], tokens[1]}
 	}
 
 	variableID := strings.Join(tokens, ":")
-	secret, err := client.RetrieveSecret(variableID)
+	secret, err := session.client.RetrieveSecret(variableID)
 	if err == nil {
 		return secret, nil
 	}
+	if usesStoredSession(session.config) && (isSessionRejected(err) || p.refreshRejected(session.client, err)) {
+		return nil, p.rejectSession(session.client, err)
+	}
 	log.Printf("WARN: Conjur provider could not retrieve variable '%s': %s", variableID, err)
-	return nil, newRetrieveError(variableID, p.Config.ApplianceURL, p.mode, err)
+	return nil, newRetrieveError(variableID, session.config.ApplianceURL, p.mode, err)
+}
+
+// refreshRejected reports whether err, from retrieving a secret, is a 400 caused
+// by Conjur rejecting the refresh of an expired stored session. RetrieveSecret
+// refreshes the access token first and reports a failed refresh like any other
+// error, and the 400 can't be told from a bad request by its status. Refreshing
+// again attributes it: it fails the same way for an expired session, and
+// succeeds, or fails otherwise, for a bad request. It is only done after a 400,
+// so a successful request reads the stored session once.
+func (p *Provider) refreshRejected(client ConjurClient, err error) bool {
+	return isBadRequest(err) && isRefreshRejected(client.RefreshToken())
+}
+
+// rejectSession handles a stored session that Conjur rejected after the client
+// was constructed, e.g. because it expired. The client is discarded because it
+// may hold credentials read when it was constructed, e.g. a stored API key, so
+// the next request reads the session stored by the next `conjur login`.
+func (p *Provider) rejectSession(client ConjurClient, cause error) error {
+	log.Printf("WARN: Conjur provider was rejected by Conjur: %s", cause)
+	p.discardClient(client)
+	return newSessionError()
+}
+
+// discardClient makes the next call to conjurClient construct a new client,
+// unless client has already been replaced.
+func (p *Provider) discardClient(client ConjurClient) {
+	p.initMu.Lock()
+	defer p.initMu.Unlock()
+	if p.Conjur == client {
+		p.Conjur = nil
+	}
+}
+
+// conjurSession is the Conjur client and the configuration it was constructed
+// with. They are read together under initMu, because a discarded client is
+// replaced, and the configuration reloaded, while other requests still use them.
+type conjurSession struct {
+	client ConjurClient
+	config conjurapi.Config
 }
 
 // conjurClient returns the Conjur client, constructing it on first use. A
 // failed construction is retried by calls that start after it failed.
-func (p *Provider) conjurClient() (ConjurClient, error) {
+func (p *Provider) conjurClient() (conjurSession, error) {
 	requestedAt := time.Now()
 	p.initMu.Lock()
 	defer p.initMu.Unlock()
@@ -287,12 +331,12 @@ func (p *Provider) conjurClient() (ConjurClient, error) {
 		// Construction failed while this call waited for initMu. Retrying at
 		// once would hold initMu for another full attempt (minutes in K8s
 		// mode) while every queued request keeps waiting.
-		return nil, p.initErr
+		return conjurSession{}, p.initErr
 	case p.Conjur == nil:
 		var client ConjurClient
 		if client, err = p.newConjurClient(); err != nil {
 			p.initErr, p.initFailedAt = err, time.Now()
-			return nil, err
+			return conjurSession{}, err
 		}
 		p.Conjur = client
 	case p.mode == authnModeK8s:
@@ -305,7 +349,7 @@ func (p *Provider) conjurClient() (ConjurClient, error) {
 		p.Conjur = client
 	}
 
-	return p.Conjur, nil
+	return conjurSession{client: p.Conjur, config: p.Config}, nil
 }
 
 // newConjurClient loads the Conjur configuration and constructs the client of
@@ -320,32 +364,90 @@ func (p *Provider) newConjurClient() (ConjurClient, error) {
 
 	client, err := p.clientFactory(p.Config, telemetryData)
 	if err != nil {
-		if p.mode == authnModeEnvironment {
-			return nil, fmt.Errorf("ERROR: Could not create new Conjur provider: %s", err)
+		if usesStoredSession(p.Config) {
+			log.Printf("WARN: Conjur provider could not create a client from the stored session: %s", err)
+			return nil, newSessionError()
 		}
-		log.Printf("ERROR: Conjur provider could not create a Conjur client: %s", err)
+		// Validation has passed and these constructors make no network call, so
+		// a failure that isn't a stored session is a configuration problem,
+		// such as an unreadable certificate.
+		log.Printf("ERROR: Conjur provider could not create a client: %s", err)
 		return nil, newClientConfigError()
 	}
 	return client, nil
 }
 
 // loadConfig loads the Conjur configuration with read-only credential storage,
-// so that the provider never writes or refreshes stored credentials. The
-// storage mode is set before the configuration is loaded because LoadConfig
-// resolves it.
+// so that the provider can read credentials stored by `conjur login` but never
+// stores credentials or tokens. The SDK may still try to refresh an expired
+// stored session; the result is not stored. The storage mode is set before the
+// configuration is loaded because LoadConfig resolves it. Credential storage is
+// disabled unless a stored session is read, i.e. in the environment mode with no
+// token, certificate or JWT authentication set, because the SDK creates an
+// empty ~/.netrc whenever it opens file storage, read-only or not.
 func (p *Provider) loadConfig() error {
-	p.storageModeSetter(conjurapi.CredentialStorageModeReadOnly)
-	config, err := conjurapi.LoadConfig()
+	config, err := p.setStorageModeAndLoadConfig()
 	if err != nil {
 		log.Printf("ERROR: Conjur provider could not load configuration: %s", err)
 		return newConfigError()
 	}
-	// An explicit mode wins over CONJUR_CREDENTIAL_STORAGE_MODE, which would
-	// otherwise override the default set above.
+	// The setter above only sets the SDK's default, which the environment can
+	// override. The mode set here on the loaded configuration is the one the
+	// client uses, so ReadOnly holds whatever CONJUR_CREDENTIAL_STORAGE_MODE
+	// says. Where there is no storage to read, CredentialStorage below turns it
+	// off altogether.
 	config.CredentialStorageMode = conjurapi.CredentialStorageModeReadOnly
-	config.CredentialStorage = conjurapi.CredentialStorageNone
+	if p.mode != authnModeEnvironment || !readsStoredCredentials(config) {
+		config.CredentialStorage = conjurapi.CredentialStorageNone
+	}
+	// LoadConfig doesn't fail for a missing ~/.conjurrc, so an incomplete
+	// configuration (e.g. no appliance URL) would otherwise fail in the
+	// client constructor, which validates it, and be reported as a missing
+	// session (environment mode) or as an SDK error. A copy is validated, because Validate
+	// changes the configuration it is called on.
+	validated := config
+	if err := validated.Validate(); err != nil {
+		log.Printf("ERROR: Conjur provider configuration is invalid: %s", err)
+		return newClientConfigError()
+	}
 	p.Config = config
 	return nil
+}
+
+// readsStoredCredentials reports whether, in the environment mode, the SDK
+// falls back to credentials stored by `conjur login`. It mirrors
+// NewClientFromEnvironment: a token, certificate or JWT authentication set in
+// the environment is used instead, and never reads storage. The API key and
+// token file, which the SDK checks too, select other modes. The IAM, Azure and
+// GCP authenticators authenticate with the cloud identity, and the SDK only
+// consults storage for a cached token, which a read-only provider can't keep.
+func readsStoredCredentials(config conjurapi.Config) bool {
+	switch config.AuthnType {
+	case "cert", "iam", "azure", "gcp":
+		return false
+	}
+	return os.Getenv("CONJUR_AUTHN_TOKEN") == "" &&
+		config.JWTFilePath == "" &&
+		os.Getenv("CONJUR_AUTHN_JWT_SERVICE_ID") == ""
+}
+
+// usesStoredSession reports whether a client built with config reads a session
+// stored by `conjur login`, which is what `conjur login` can fix.
+func usesStoredSession(config conjurapi.Config) bool {
+	return config.CredentialStorage != conjurapi.CredentialStorageNone
+}
+
+// storageModeMu serializes setting the SDK's default credential storage mode
+// and loading the configuration that reads it. The setter writes package-level
+// variables that LoadConfig reads, without a lock of its own, so Providers,
+// whose initMu is per Provider, must not interleave them.
+var storageModeMu sync.Mutex
+
+func (p *Provider) setStorageModeAndLoadConfig() (conjurapi.Config, error) {
+	storageModeMu.Lock()
+	defer storageModeMu.Unlock()
+	p.storageModeSetter(conjurapi.CredentialStorageModeReadOnly)
+	return conjurapi.LoadConfig()
 }
 
 // newK8sClient logs in to Conjur with the Kubernetes authenticator, creates a
@@ -353,18 +455,21 @@ func (p *Provider) loadConfig() error {
 func (p *Provider) newK8sClient() (ConjurClient, error) {
 	conjurAuthenticator, err := authenticator.NewAuthenticator(p.AuthenticatorConfig)
 	if err != nil {
-		return nil, fmt.Errorf("ERROR: Conjur provider could not retrieve access token using the authenticator client: %s", err)
+		log.Printf("ERROR: Conjur provider could not retrieve access token using the authenticator client: %s", err)
+		return nil, newK8sAuthenticateError()
 	}
 	p.Authenticator = conjurAuthenticator
 
 	if err = p.fetchAccessToken(); err != nil {
-		return nil, err
+		log.Printf("ERROR: %s", err)
+		return nil, newK8sAuthenticateError()
 	}
 
 	// Once the token file has been loaded, create a new instance of the Conjur client
 	client, err := conjurapi.NewClientFromTokenFile(p.Config, authenticatorTokenFile, telemetryData)
 	if err != nil {
-		return nil, fmt.Errorf("ERROR: Could not create new Conjur provider: %s", err)
+		log.Printf("ERROR: Could not create new Conjur provider: %s", err)
+		return nil, newClientConfigError()
 	}
 
 	// Started only once the client exists, so a failed construction that is

@@ -213,3 +213,60 @@ func newConfigError() error {
 			"(or the file named by CONJURRC) is readable and valid YAML",
 	)
 }
+
+// newSessionError is returned in the environment (P4) mode, when it reads a
+// session stored by `conjur login`, if the client cannot be constructed or
+// Conjur rejects its session. Typically no session
+// was stored by `conjur login`, or it has expired. The provider picks up a
+// fresh session on the next request without a restart.
+func newSessionError() error {
+	return &providererrors.CredentialFetchError{
+		Code:     providererrors.ErrAuthFailed,
+		Provider: providerName,
+		Message: "no valid Conjur session was found, or it has expired; run `conjur login` " +
+			"to authenticate, then retry the request (if you don't use a login session, check " +
+			"the CONJUR_* settings); see the Secretless log for the cause",
+	}
+}
+
+// isSessionRejected reports whether err, from retrieving a secret, is Conjur
+// rejecting the session: it answers 401 to a rejected access token. Other
+// statuses, including 400, concern the request or the secret.
+func isSessionRejected(err error) bool {
+	var conjurErr *response.ConjurError
+	if !errors.As(err, &conjurErr) {
+		return false
+	}
+	return conjurErr.Code == http.StatusUnauthorized
+}
+
+// isRefreshRejected reports whether err, from refreshing the access token, is
+// Conjur rejecting the stored session. A refresh with an expired stored OIDC
+// session is answered with 401 or, because the SDK then replays an empty
+// authorization code, 400 (CONJ00009E), which can't be told apart by the
+// status. Other failures say nothing about the session: Conjur being
+// unreachable or answering 5xx, or a failure inside the SDK.
+func isRefreshRejected(err error) bool {
+	var conjurErr *response.ConjurError
+	if !errors.As(err, &conjurErr) {
+		return false
+	}
+	return conjurErr.Code == http.StatusUnauthorized || conjurErr.Code == http.StatusBadRequest
+}
+
+// isBadRequest reports whether err is Conjur answering 400.
+func isBadRequest(err error) bool {
+	var conjurErr *response.ConjurError
+	return errors.As(err, &conjurErr) && conjurErr.Code == http.StatusBadRequest
+}
+
+// newK8sAuthenticateError is returned when the Kubernetes authenticator cannot
+// obtain an access token from Conjur. The cause is logged by the caller, so no
+// SDK strings cross the provider boundary.
+func newK8sAuthenticateError() error {
+	return newCredentialFetchError(
+		providererrors.ErrAuthFailed,
+		"the Conjur Kubernetes authenticator could not obtain an access token; check "+
+			"CONJUR_AUTHN_LOGIN and the Conjur authenticator configured by CONJUR_AUTHN_URL",
+	)
+}

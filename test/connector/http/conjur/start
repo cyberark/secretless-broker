@@ -2,6 +2,10 @@
 
 ./stop
 
+# Throwaway data key, generated per run so no key is committed to the repo
+CONJUR_DATA_KEY=$(docker run --rm cyberark/conjur data-key generate)
+export CONJUR_DATA_KEY
+
 docker compose build
 docker compose up -d conjur
 docker compose exec -T conjur conjurctl wait -r 240

@@ -1,0 +1,57 @@
+services:
+  pg:
+    image: postgres:15
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: password
+      POSTGRES_PASSWORD: SuperSecure
+
+  # The OpenID Connect provider of the authn-oidc/idp authenticator, set up as
+  # in Conjur's own tests. ./start defines the client and the user alice.
+  keycloak:
+    image: registry.tld/jboss/keycloak:4.3.0.Final
+    hostname: keycloak
+    ulimits:
+      nofile:
+        soft: 6114
+        hard: 6114
+    environment:
+      DB_VENDOR: H2
+      KEYCLOAK_USER: admin
+      KEYCLOAK_PASSWORD: admin
+      KEYCLOAK_CLIENT_ID: conjurClient
+      KEYCLOAK_CLIENT_SECRET: "1234"
+      KEYCLOAK_REDIRECT_URI: http://localhost:8888/callback
+      KEYCLOAK_APP_USER_PASSWORD: alice
+    ports:
+      - 8080
+    volumes:
+      - ./keycloak:/scripts:ro
+
+  conjur:
+    image: cyberark/conjur:latest
+    command: server -a dev -f /work/conjur.yml
+    environment:
+      DATABASE_URL: postgres://postgres:SuperSecure@pg/postgres
+      CONJUR_DATA_KEY: ${CONJUR_DATA_KEY:-} # exported by ./start
+      CONJUR_AUTHENTICATORS: authn,authn-oidc/idp
+      RAILS_ENV: development
+    ports:
+      - 80
+    volumes:
+      - .:/work
+    depends_on:
+      - pg
+      - keycloak
+
+  test:
+    image: secretless-dev
+    command: go test -tags integration -v -covermode=atomic -coverpkg="../../../..." -coverprofile="/test-coverage/cover.out" ./test/providers/conjursession
+    user: secretless
+    environment:
+      SB_RUN_COVERAGE: "true"
+      CONJUR_APPLIANCE_URL: http://conjur
+      OIDC_IDP_URL: http://keycloak:8080
+    volumes:
+      - ./test-coverage:/test-coverage
+    depends_on:
+      - conjur

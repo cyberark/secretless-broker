@@ -163,10 +163,11 @@ func GomssqlExec(
 	}
 	defer conn.Close()
 
-	ctx, _ := context.WithDeadline(
+	ctx, cancel := context.WithDeadline(
 		context.Background(),
 		time.Now().Add(1*time.Second),
 	)
+	defer cancel()
 
 	if query == "" {
 		_, err := conn.Conn(ctx)

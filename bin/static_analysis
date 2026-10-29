@@ -1,0 +1,49 @@
+#!/bin/bash
+
+set -eo pipefail
+
+. bin/build_utils
+
+current_dir=$("$(dirname "$0")"/abspath)
+toplevel_dir=$current_dir/..
+
+function main() {
+  retrieve_cyberark_ca_cert
+  build_test_docker_image
+  run_static_analysis
+}
+
+function build_test_docker_image() {
+  echo "Building unit test image..."
+  docker build "$toplevel_dir" \
+               -t secretless-unit-test-runner:latest \
+               -f "$toplevel_dir"/Dockerfile.test
+}
+
+function run_static_analysis() {
+  echo "Running go vet..."
+  docker run --rm -t \
+    --volume "$toplevel_dir"/:/secretless \
+    secretless-unit-test-runner:latest \
+    go vet ./...
+
+  echo "Running secret-containment check..."
+  docker run --rm -t \
+    --volume "$toplevel_dir"/:/secretless \
+    secretless-unit-test-runner:latest \
+    ./bin/check-secret-containment
+
+  echo "Running go test -race..."
+  docker run --rm -t \
+    --volume "$toplevel_dir"/:/secretless \
+    secretless-unit-test-runner:latest \
+    go test -race -timeout 3m \
+      ./cmd/secretless-broker/... \
+      ./cmd/summon2/... \
+      ./internal/... \
+      ./pkg/apis/... \
+      ./pkg/secretless/... \
+      ./test/check_secret_containment/...
+}
+
+main

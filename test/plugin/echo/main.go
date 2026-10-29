@@ -33,7 +33,7 @@ func acceptConnections(listener net.Listener) chan net.Conn {
 		for {
 			client, err := listener.Accept()
 			if client == nil {
-				log.Printf("Could not accept connection: " + err.Error())
+				log.Printf("Could not accept connection: %s", err)
 				continue
 			}
 

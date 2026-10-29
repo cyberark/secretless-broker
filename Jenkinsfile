@@ -191,9 +191,7 @@ pipeline {
           infraPoolConnect(INFRAPOOL_EXECUTORV2_AGENT_0) { infrapool ->
             infrapool.agentSh '''
               test "$(id -u)" -ne 0
-              go vet ./...
-              ./bin/check-secret-containment
-              go test -race ./...
+              ./bin/static_analysis
             '''
           }
         }

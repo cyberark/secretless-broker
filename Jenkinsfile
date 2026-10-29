@@ -185,6 +185,21 @@ pipeline {
       }
     }
 
+    stage('Static Analysis') {
+      steps {
+        script {
+          infraPoolConnect(INFRAPOOL_EXECUTORV2_AGENT_0) { infrapool ->
+            infrapool.agentSh '''
+              test "$(id -u)" -ne 0
+              go vet ./...
+              ./bin/check-secret-containment
+              go test -race ./...
+            '''
+          }
+        }
+      }
+    }
+
     stage('Build and Unit tests') {
       parallel {
         stage('Build Images') {

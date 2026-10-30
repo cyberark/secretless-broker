@@ -30,12 +30,13 @@ func writeGoFile(t *testing.T, dir, relPath, content string) {
 	require.NoError(t, os.WriteFile(full, []byte(content), 0o644))
 }
 
-// run executes the check script in dir and returns its combined output and
-// the exit error (nil on exit 0).
-func run(t *testing.T, dir string) (string, error) {
+// run executes the check script in dir with optional extra environment
+// variables and returns its combined output and the exit error (nil on exit 0).
+func run(t *testing.T, dir string, env ...string) (string, error) {
 	t.Helper()
 	cmd := exec.Command("bash", scriptPath(t))
 	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), env...)
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
@@ -96,6 +97,26 @@ func TestEmptyRepo_Passes(t *testing.T) {
 	out, err := run(t, t.TempDir())
 	assert.NoError(t, err, "a repo without internal/, pkg/ or cmd/ must pass; output:\n%s", out)
 	assert.Contains(t, out, "OK: all secret-containment checks passed.")
+}
+
+// A grep that rejects --include (as BusyBox grep does) must fail the script
+// rather than look like a scan with no matches.
+func TestGrepError_FailsClosed(t *testing.T) {
+	realGrep, err := exec.LookPath("grep")
+	require.NoError(t, err)
+	binDir := t.TempDir()
+	writeGoFile(t, binDir, "grep", `#!/bin/sh
+for arg in "$@"; do
+	case "$arg" in --include*) echo "grep: unrecognized option: $arg" >&2; exit 2 ;; esac
+done
+exec `+realGrep+` "$@"
+`)
+	require.NoError(t, os.Chmod(filepath.Join(binDir, "grep"), 0o755))
+
+	out, err := run(t, repoWith(t, nil), "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	require.Error(t, err, "expected exit non-zero when grep fails; output:\n%s", out)
+	assert.Contains(t, out, "failed with exit code 2")
+	assert.NotContains(t, out, "OK: all secret-containment checks passed.")
 }
 
 func TestOI3Boundary_ImportOutsideAdapter_Fails(t *testing.T) {

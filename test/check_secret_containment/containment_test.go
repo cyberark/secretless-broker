@@ -118,6 +118,30 @@ import "github.com/cyberark/conjur-api-go/conjurapi"
 
 var _ conjurapi.Config
 `},
+		"repo root": {"main.go", `package main
+
+import "github.com/cyberark/conjur-api-go/conjurapi"
+
+var _ conjurapi.Config
+`},
+		"examples": {"examples/demo/main.go", `package main
+
+import "github.com/cyberark/conjur-api-go/conjurapi"
+
+var _ conjurapi.Config
+`},
+		"third_party": {"third_party/lib/lib.go", `package lib
+
+import "github.com/cyberark/conjur-api-go/conjurapi"
+
+var _ conjurapi.Config
+`},
+		"test file outside test/": {"internal/other/other_test.go", `package other
+
+import "github.com/cyberark/conjur-api-go/conjurapi"
+
+var _ conjurapi.Config
+`},
 		"aliased import": {"internal/other/bad.go", `package other
 
 import capi "github.com/cyberark/conjur-api-go/conjurapi"
@@ -138,6 +162,16 @@ var _ *response.ConjurError
 			assert.Contains(t, out, tc.path)
 		})
 	}
+}
+
+func TestOI3Boundary_TestDirExcluded_Passes(t *testing.T) {
+	out, err := run(t, repoWith(t, map[string]string{"test/providers/conjur/fixture_test.go": `package conjur
+
+import "github.com/cyberark/conjur-api-go/conjurapi"
+
+var _ conjurapi.Config
+`}))
+	assert.NoError(t, err, "test/ is exempt from the OI-3 boundary; output:\n%s", out)
 }
 
 func TestOI3Boundary_NameInCommentOnly_Passes(t *testing.T) {

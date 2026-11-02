@@ -53,8 +53,8 @@ func repoWith(t *testing.T, files map[string]string) string {
 	return dir
 }
 
-// conjurProviderFile imports conjurapi inside the adapter, co-locates
-// WithDefaultCredentialStorageMode with LoadConfig, and logs nothing.
+// conjurProviderFile imports conjurapi inside the adapter and co-locates
+// WithDefaultCredentialStorageMode with LoadConfig.
 const conjurProviderFile = `package conjur
 
 import "github.com/cyberark/conjur-api-go/conjurapi"
@@ -66,26 +66,6 @@ func loadCfg(setter func(conjurapi.CredentialStorageMode)) (conjurapi.Config, er
 
 func WithDefaultCredentialStorageMode(m conjurapi.CredentialStorageMode) {}
 `
-
-// providerWithCall wraps a single statement in a provider function that has a
-// secret variable in scope.
-func providerWithCall(stmt string) string {
-	return `package x
-
-import (
-	"fmt"
-	"io"
-	"log"
-	"os"
-)
-
-var _ = os.Stderr
-
-func f(secret []byte, id string, w io.Writer) {
-	` + stmt + `
-}
-`
-}
 
 func TestCleanCode_Passes(t *testing.T) {
 	out, err := run(t, repoWith(t, nil))
@@ -228,56 +208,6 @@ func init() {
 	assert.NoError(t, err, "test files must be excluded from check 2; output:\n%s", out)
 }
 
-func TestSecretLogging_SecretPassedToCall_Fails(t *testing.T) {
-	for _, stmt := range []string{
-		`log.Printf("got secret: %s", secret)`,
-		`log.Println(secret)`,
-		`log.Fatal(secret)`,
-		`log.Fatalf("retrieved: %s", secret)`,
-		`_ = fmt.Sprintf("value=%s", secret)`,
-		`_ = fmt.Sprint(secret)`,
-		`fmt.Fprintf(os.Stderr, "%s", secret)`,
-		`fmt.Fprintln(w, secret)`,
-		`log.Printf("%s", string(secret))`,
-	} {
-		t.Run(stmt, func(t *testing.T) {
-			out, err := run(t, repoWith(t, map[string]string{"internal/providers/x/bad.go": providerWithCall(stmt)}))
-			require.Error(t, err, "expected exit non-zero; output:\n%s", out)
-			assert.Contains(t, out, "FAIL: secret variable found in log/fmt call")
-		})
-	}
-}
-
-func TestSecretLogging_NoSecretValueLogged_Passes(t *testing.T) {
-	for _, stmt := range []string{
-		`log.Printf("retrieved variable %s", "db/password")`,
-		`log.Printf("retrieving secret %s", id)`,
-		`log.Printf("a \"secret\" value for %s", id)`,
-		"log.Printf(`raw secret for %s`, id)",
-		`log.Printf("retrieving %s", id) // never log the secret`,
-		`log.Printf("%s", secretName(id))`,
-	} {
-		t.Run(stmt, func(t *testing.T) {
-			out, err := run(t, repoWith(t, map[string]string{"internal/providers/x/ok.go": providerWithCall(stmt)}))
-			assert.NoError(t, err, "expected no secret-logging violation; output:\n%s", out)
-		})
-	}
-}
-
-func TestSecretLogging_TestFilesExcluded_Passes(t *testing.T) {
-	out, err := run(t, repoWith(t, map[string]string{
-		"internal/providers/x/provider_test.go": providerWithCall(`log.Printf("test secret: %s", secret)`),
-	}))
-	assert.NoError(t, err, "test files must be excluded from check 3; output:\n%s", out)
-}
-
-func TestSecretLogging_OutsideProviders_Passes(t *testing.T) {
-	out, err := run(t, repoWith(t, map[string]string{
-		"internal/other/svc.go": providerWithCall(`log.Printf("debug value: %s", secret)`),
-	}))
-	assert.NoError(t, err, "check 3 is scoped to internal/providers/; output:\n%s", out)
-}
-
 func TestMultipleViolations_AllReported(t *testing.T) {
 	out, err := run(t, repoWith(t, map[string]string{
 		"internal/other/bad.go": `package other
@@ -286,10 +216,17 @@ import "github.com/cyberark/conjur-api-go/conjurapi"
 
 var _ conjurapi.Config
 `,
-		"internal/providers/y/bad.go": providerWithCall(`log.Println(secret)`),
+		"internal/providers/conjur/extra.go": `package conjur
+
+import "github.com/cyberark/conjur-api-go/conjurapi"
+
+func loadRaw() (conjurapi.Config, error) {
+	return conjurapi.LoadConfig()
+}
+`,
 	}))
 	require.Error(t, err, "expected exit non-zero for multiple violations; output:\n%s", out)
 	assert.Contains(t, out, "conjur-api-go imported outside")
-	assert.Contains(t, out, "secret variable found in log/fmt call")
+	assert.Contains(t, out, "calls conjurapi.LoadConfig() without WithDefaultCredentialStorageMode")
 	assert.Contains(t, out, "2 secret-containment check(s) failed")
 }

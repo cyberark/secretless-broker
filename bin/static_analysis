@@ -33,17 +33,12 @@ function run_static_analysis() {
     secretless-unit-test-runner:latest \
     ./bin/check-secret-containment
 
+  # The broker's own unit tests already run with -race in bin/test_unit.
   echo "Running go test -race..."
   docker run --rm -t \
     --volume "$toplevel_dir"/:/secretless \
     secretless-unit-test-runner:latest \
-    go test -race -timeout 3m \
-      ./cmd/secretless-broker/... \
-      ./cmd/summon2/... \
-      ./internal/... \
-      ./pkg/apis/... \
-      ./pkg/secretless/... \
-      ./test/check_secret_containment/...
+    go test -race -timeout 3m ./test/check_secret_containment/...
 }
 
 main

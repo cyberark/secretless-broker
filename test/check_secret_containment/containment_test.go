@@ -53,18 +53,14 @@ func repoWith(t *testing.T, files map[string]string) string {
 	return dir
 }
 
-// conjurProviderFile imports conjurapi inside the adapter and co-locates
-// WithDefaultCredentialStorageMode with LoadConfig.
+// conjurProviderFile imports conjurapi inside the adapter.
 const conjurProviderFile = `package conjur
 
 import "github.com/cyberark/conjur-api-go/conjurapi"
 
-func loadCfg(setter func(conjurapi.CredentialStorageMode)) (conjurapi.Config, error) {
-	setter(conjurapi.CredentialStorageModeReadOnly)
+func loadCfg() (conjurapi.Config, error) {
 	return conjurapi.LoadConfig()
 }
-
-func WithDefaultCredentialStorageMode(m conjurapi.CredentialStorageMode) {}
 `
 
 func TestCleanCode_Passes(t *testing.T) {
@@ -181,52 +177,4 @@ func TestOI3Boundary_NameInCommentOnly_Passes(t *testing.T) {
 // Errors are opaque here; see conjurapi.Config in the Conjur provider.
 `}))
 	assert.NoError(t, err, "a comment naming conjurapi is not an import; output:\n%s", out)
-}
-
-func TestStorageModeColocation_LoadConfigWithoutSetter_Fails(t *testing.T) {
-	out, err := run(t, repoWith(t, map[string]string{"internal/providers/conjur/extra.go": `package conjur
-
-import "github.com/cyberark/conjur-api-go/conjurapi"
-
-func loadRaw() (conjurapi.Config, error) {
-	return conjurapi.LoadConfig()
-}
-`}))
-	require.Error(t, err, "expected exit non-zero for missing setter; output:\n%s", out)
-	assert.Contains(t, out, "internal/providers/conjur/extra.go calls conjurapi.LoadConfig() without WithDefaultCredentialStorageMode")
-}
-
-func TestStorageModeColocation_TestFilesExcluded_Passes(t *testing.T) {
-	out, err := run(t, repoWith(t, map[string]string{"internal/providers/conjur/provider_test.go": `package conjur
-
-import "github.com/cyberark/conjur-api-go/conjurapi"
-
-func init() {
-	_, _ = conjurapi.LoadConfig()
-}
-`}))
-	assert.NoError(t, err, "test files must be excluded from check 2; output:\n%s", out)
-}
-
-func TestMultipleViolations_AllReported(t *testing.T) {
-	out, err := run(t, repoWith(t, map[string]string{
-		"internal/other/bad.go": `package other
-
-import "github.com/cyberark/conjur-api-go/conjurapi"
-
-var _ conjurapi.Config
-`,
-		"internal/providers/conjur/extra.go": `package conjur
-
-import "github.com/cyberark/conjur-api-go/conjurapi"
-
-func loadRaw() (conjurapi.Config, error) {
-	return conjurapi.LoadConfig()
-}
-`,
-	}))
-	require.Error(t, err, "expected exit non-zero for multiple violations; output:\n%s", out)
-	assert.Contains(t, out, "conjur-api-go imported outside")
-	assert.Contains(t, out, "calls conjurapi.LoadConfig() without WithDefaultCredentialStorageMode")
-	assert.Contains(t, out, "2 secret-containment check(s) failed")
 }

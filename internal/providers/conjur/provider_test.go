@@ -328,6 +328,16 @@ func TestProviderFactory(t *testing.T) {
 			assert.Nil(t, provider.Authenticator)
 			assert.Equal(t, tc.expectedMode == authnModeK8s, provider.AuthenticatorConfig != nil)
 
+			// The selected mode is logged at INFO, whatever it is.
+			expectedInfo := map[authnMode]string{
+				authnModeAPIKey:      "Info: Conjur provider using API key-based authentication",
+				authnModeTokenFile:   "Info: Conjur provider using access token-based authentication",
+				authnModeK8s:         "Info: Conjur provider doing authentication to Conjur at endpoint " + tc.env["CONJUR_AUTHN_URL"],
+				authnModeEnvironment: "Info: Conjur provider using environment-based authentication",
+			}[tc.expectedMode]
+			require.NotEmpty(t, expectedInfo, "no INFO line expected for mode %v", tc.expectedMode)
+			assert.Contains(t, logs.String(), expectedInfo)
+
 			if tc.expectedWarn == nil {
 				assert.NotContains(t, logs.String(), "WARN")
 				return
@@ -1289,10 +1299,20 @@ func TestProvider_GetValue_Variable(t *testing.T) {
 	assert.Error(t, err)
 }
 
-func TestProvider_fetchAccessTokenLoop_NilAuthenticator(t *testing.T) {
-	p := &Provider{}
-	err := p.fetchAccessTokenLoop()
-	assert.Error(t, err)
+func Test_fetchAccessTokenLoop_NilAuthenticator(t *testing.T) {
+	logs := captureLog(t)
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		fetchAccessTokenLoop(context.Background(), nil, "/run/conjur/access-token", refreshOptions{})
+	}()
+
+	select {
+	case <-returned:
+	case <-time.After(2 * time.Second):
+		t.Fatal("fetchAccessTokenLoop did not return without an authenticator")
+	}
+	assert.Contains(t, logs.String(), "without a Kubernetes authenticator")
 }
 
 func Test_urlSupported(t *testing.T) {
@@ -1385,15 +1405,18 @@ func (m *mockAuthenticatorOnce) AuthenticateWithContext(ctx context.Context) err
 	}
 }
 
-func Test_fetchAccessToken_Succeeds(t *testing.T) {
+func Test_authenticateWithBackoff_Succeeds(t *testing.T) {
 	m := &mockAuthenticatorSuccess{}
-	p := &Provider{
-		AuthenticationMutex: &sync.Mutex{},
-		Authenticator:       m,
-	}
-	err := p.fetchAccessToken()
+	err := authenticateWithBackoff(context.Background(), m, newDefaultBackOff())
 	assert.NoError(t, err)
 	assert.True(t, m.called, "Authenticate should have been called")
+}
+
+func Test_authenticateWithBackoff_RetriesFailure(t *testing.T) {
+	m := &mockAuthenticatorOnce{}
+	err := authenticateWithBackoff(context.Background(), m, newTestBackOff(time.Second))
+	assert.NoError(t, err)
+	assert.Equal(t, 2, m.calls)
 }
 
 // CT-02 (P2 token file) and CT-04 (P4 environment): the storage mode is set

@@ -3,6 +3,7 @@ package plugin
 import (
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"sort"
 	"strings"
@@ -70,6 +71,29 @@ func (resolver *Resolver) Provider(name string) (provider plugin_v1.Provider, er
 	resolver.Providers[name] = provider
 
 	return
+}
+
+// Close closes every instantiated provider that implements io.Closer, e.g. to
+// stop its background goroutines on shutdown or configuration reload. A
+// provider that fails to close doesn't keep the others from being closed; all
+// the errors are returned, joined.
+func (resolver *Resolver) Close() error {
+	resolver.mu.Lock()
+	defer resolver.mu.Unlock()
+
+	var closeErrs []error
+	for name, provider := range resolver.Providers {
+		closer, ok := provider.(io.Closer)
+		if !ok {
+			continue
+		}
+		if err := closer.Close(); err != nil {
+			closeErrs = append(closeErrs, fmt.Errorf("closing provider '%s': %w", name, err))
+		}
+	}
+	// Sorted, as map iteration order is random.
+	sortErrorsByMessage(closeErrs)
+	return errors.Join(closeErrs...)
 }
 
 // providerError aggregates the errors produced while resolving credentials

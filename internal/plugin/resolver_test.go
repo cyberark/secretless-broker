@@ -3,6 +3,7 @@ package plugin
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -371,4 +372,69 @@ func credentialFetchErrors(err error) []providererrors.CredentialFetchError {
 		return credentialFetchErrors(e.Unwrap())
 	}
 	return nil
+}
+
+// closingProvider is a provider that records being closed and fails to close
+// with closeErr.
+type closingProvider struct {
+	fakeProvider
+	closed   int
+	closeErr error
+}
+
+func (p *closingProvider) Close() error {
+	p.closed++
+	return p.closeErr
+}
+
+func TestResolver_Close(t *testing.T) {
+	t.Run("closes only the providers that implement io.Closer", func(t *testing.T) {
+		closer := &closingProvider{fakeProvider: fakeProvider{name: "closer"}}
+		plain := &fakeProvider{name: "plain"}
+		resolver := &Resolver{Providers: map[string]plugin_v1.Provider{
+			"closer": closer,
+			"plain":  plain,
+		}}
+
+		require.NoError(t, resolver.Close())
+		assert.Equal(t, 1, closer.closed)
+	})
+
+	t.Run("closes every provider and returns all the errors", func(t *testing.T) {
+		errA, errB := errors.New("a did not stop"), errors.New("b did not stop")
+		failingA := &closingProvider{fakeProvider: fakeProvider{name: "a"}, closeErr: errA}
+		failingB := &closingProvider{fakeProvider: fakeProvider{name: "b"}, closeErr: errB}
+		ok := &closingProvider{fakeProvider: fakeProvider{name: "ok"}}
+		resolver := &Resolver{Providers: map[string]plugin_v1.Provider{
+			"a":  failingA,
+			"b":  failingB,
+			"ok": ok,
+		}}
+
+		err := resolver.Close()
+
+		require.Error(t, err)
+		assert.ErrorIs(t, err, errA)
+		assert.ErrorIs(t, err, errB)
+		assert.Equal(t, "closing provider 'a': a did not stop\nclosing provider 'b': b did not stop", err.Error())
+		assert.Equal(t, 1, failingA.closed)
+		assert.Equal(t, 1, failingB.closed)
+		assert.Equal(t, 1, ok.closed)
+	})
+
+	t.Run("closes the providers it instantiated", func(t *testing.T) {
+		closer := &closingProvider{fakeProvider: fakeProvider{name: "closer"}}
+		resolver := NewResolver(map[string]func(plugin_v1.ProviderOptions) (plugin_v1.Provider, error){
+			"closer": func(plugin_v1.ProviderOptions) (plugin_v1.Provider, error) { return closer, nil },
+		}, nil, nil)
+		_, err := resolver.Provider("closer")
+		require.NoError(t, err)
+
+		require.NoError(t, resolver.(io.Closer).Close())
+		assert.Equal(t, 1, closer.closed)
+	})
+
+	t.Run("no providers", func(t *testing.T) {
+		assert.NoError(t, (&Resolver{Providers: map[string]plugin_v1.Provider{}}).Close())
+	})
 }

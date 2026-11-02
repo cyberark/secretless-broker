@@ -79,6 +79,61 @@ func TestProxyServicesStop(t *testing.T) {
 	assert.True(t, ms2.stopped)
 }
 
+// closingResolver is a resolver that records being closed, after the services
+// it was given have been stopped, and fails to close with closeErr.
+type closingResolver struct {
+	mockResolver
+	services []*mockService
+	closes   int
+	// servicesStopped records whether the services were stopped at the first
+	// close.
+	servicesStopped bool
+	closeErr        error
+}
+
+func (r *closingResolver) Close() error {
+	r.closes++
+	if r.closes == 1 {
+		r.servicesStopped = true
+		for _, svc := range r.services {
+			r.servicesStopped = r.servicesStopped && svc.stopped
+		}
+	}
+	return r.closeErr
+}
+
+func TestProxyServicesStop_ClosesResolver(t *testing.T) {
+	t.Run("closes the resolver after stopping the services", func(t *testing.T) {
+		ms := &mockService{}
+		resolver := &closingResolver{services: []*mockService{ms}}
+		ps := &proxyServices{logger: &testLogger{}, resolver: resolver, runningServices: []internal.Service{ms}}
+
+		require.NoError(t, ps.Stop())
+		assert.Equal(t, 1, resolver.closes)
+		assert.True(t, resolver.servicesStopped, "services must be stopped before the resolver is closed")
+	})
+
+	t.Run("reports a close failure with the stop failures", func(t *testing.T) {
+		ms := &mockService{stopErr: errors.New("service did not stop")}
+		resolver := &closingResolver{closeErr: errors.New("provider did not stop")}
+		ps := &proxyServices{logger: &testLogger{}, resolver: resolver, runningServices: []internal.Service{ms}}
+
+		err := ps.Stop()
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "service did not stop")
+		assert.Contains(t, err.Error(), "provider did not stop")
+		assert.Equal(t, 1, resolver.closes)
+	})
+
+	t.Run("closes the resolver built by NewProxyServices", func(t *testing.T) {
+		ps := NewProxyServices(v2.Config{}, &fakeAvailablePlugins{}, &testLogger{}, nil).(*proxyServices)
+		_, ok := ps.resolver.(io.Closer)
+		require.True(t, ok, "the plugin resolver must implement io.Closer")
+		assert.NoError(t, ps.Stop())
+	})
+}
+
 func TestProxyServicesCredsRetriever(t *testing.T) {
 	mock := &mockResolver{}
 	ps := &proxyServices{resolver: mock}

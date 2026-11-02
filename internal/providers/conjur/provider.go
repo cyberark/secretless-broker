@@ -1,8 +1,9 @@
 package conjur
 
 import (
-	"errors"
+	"context"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"strings"
@@ -57,10 +58,40 @@ type ClientFactory func(conjurapi.Config, ...conjurapi.Telemetry) (ConjurClient,
 // storage mode.
 type StorageModeSetter func(conjurapi.CredentialStorageMode)
 
+// authenticatorFactory constructs the Conjur Kubernetes authenticator used in
+// the K8s in-process mode.
+type authenticatorFactory func(authnConfig.Configuration) (authenticator.Authenticator, error)
+
+// refreshOptions configures how the K8s in-process mode obtains and refreshes
+// its access token.
+type refreshOptions struct {
+	// interval is the wait between successful refreshes.
+	interval time.Duration
+	// newBackOff returns the backoff of one round of authentication attempts.
+	newBackOff func() *backoff.ExponentialBackOff
+}
+
+// defaultCloseTimeout bounds how long Close waits for the token refresh to stop.
+const defaultCloseTimeout = 2 * time.Second
+
+// newDefaultBackOff returns the backoff of one round of K8s authentication
+// attempts.
+func newDefaultBackOff() *backoff.ExponentialBackOff {
+	expBackoff := backoff.NewExponentialBackOff()
+	expBackoff.InitialInterval = 2 * time.Second
+	expBackoff.RandomizationFactor = 0.5
+	expBackoff.Multiplier = 2
+	expBackoff.MaxInterval = 15 * time.Second
+	expBackoff.MaxElapsedTime = 2 * time.Minute
+	return expBackoff
+}
+
+// Provider is closed by the Provider Engine to stop the K8s token refresh.
+var _ io.Closer = (*Provider)(nil)
+
 // Provider provides data values from the Conjur vault.
 type Provider struct {
 	// Data related to Provider config
-	AuthenticationMutex *sync.Mutex
 	Authenticator       authenticator.Authenticator
 	AuthenticatorConfig authnConfig.Configuration
 	Config              conjurapi.Config
@@ -85,6 +116,27 @@ type Provider struct {
 	// initErr and initFailedAt record the last failed construction of Conjur.
 	initErr      error
 	initFailedAt time.Time
+
+	// K8s in-process mode. The authenticator writes the token file atomically
+	// (a temporary file renamed over it; this needs a conjur-authn-k8s-client
+	// that does so), so readers of the file need no lock: requests are never
+	// blocked by a refresh, and a refresh never waits for requests. Requests
+	// are served from the cached token while a refresh is in progress or
+	// hanging. Caveat: where the token file is a single-file mount, the SDK
+	// falls back to a non-atomic write, and a reader can then see a partial
+	// token.
+	k8sTokenFile     string
+	newAuthenticator authenticatorFactory
+	refresh          refreshOptions
+
+	// ctx and cancel span the lifetime of the Provider in the K8s in-process
+	// mode; Close cancels ctx. lifeMu guards the start of the token refresh
+	// against Close, and loopDone is closed when the token refresh returns.
+	ctx          context.Context
+	cancel       context.CancelFunc
+	lifeMu       sync.Mutex
+	loopDone     chan struct{}
+	closeTimeout time.Duration
 }
 
 // newClient is the default ClientFactory. It uses the constructor of the
@@ -100,6 +152,8 @@ func (p *Provider) newClient(config conjurapi.Config, telemetry ...conjurapi.Tel
 		client, err = conjurapi.NewClientFromKey(config, authn.LoginPair{Login: p.Username, APIKey: p.APIKey}, telemetry...)
 	case authnModeTokenFile:
 		client, err = conjurapi.NewClientFromTokenFile(config, p.tokenFile, telemetry...)
+	case authnModeK8s:
+		client, err = conjurapi.NewClientFromTokenFile(config, p.k8sTokenFile, telemetry...)
 	default:
 		client, err = conjurapi.NewClientFromEnvironment(config, telemetry...)
 	}
@@ -147,15 +201,18 @@ func newProvider(
 	}
 
 	provider := &Provider{
-		Name:                options.Name,
-		Username:            os.Getenv("CONJUR_AUTHN_LOGIN"),
-		APIKey:              os.Getenv("CONJUR_AUTHN_API_KEY"),
-		AuthnURL:            os.Getenv("CONJUR_AUTHN_URL"),
-		AuthenticationMutex: &sync.Mutex{},
-		Version:             version,
-		tokenFile:           os.Getenv("CONJUR_AUTHN_TOKEN_FILE"),
-		clientFactory:       clientFactory,
-		storageModeSetter:   storageModeSetter,
+		Name:              options.Name,
+		Username:          os.Getenv("CONJUR_AUTHN_LOGIN"),
+		APIKey:            os.Getenv("CONJUR_AUTHN_API_KEY"),
+		AuthnURL:          os.Getenv("CONJUR_AUTHN_URL"),
+		Version:           version,
+		tokenFile:         os.Getenv("CONJUR_AUTHN_TOKEN_FILE"),
+		clientFactory:     clientFactory,
+		storageModeSetter: storageModeSetter,
+		k8sTokenFile:      authenticatorTokenFile,
+		newAuthenticator:  authenticator.NewAuthenticator,
+		refresh:           refreshOptions{newBackOff: newDefaultBackOff},
+		closeTimeout:      defaultCloseTimeout,
 	}
 	if provider.clientFactory == nil {
 		provider.clientFactory = provider.newClient
@@ -173,13 +230,15 @@ func newProvider(
 	case authnModeTokenFile:
 		log.Printf("Info: Conjur provider using access token-based authentication")
 	case authnModeK8s:
-		log.Printf("Info: Conjur provider doing auhtentication to conjur to endpoint %s", provider.AuthnURL)
+		log.Printf("Info: Conjur provider doing authentication to Conjur at endpoint %s", provider.AuthnURL)
 
 		// Load the authenticator config from the environment. This only
 		// validates the environment; logging in to Conjur happens on first use.
 		if provider.AuthenticatorConfig, err = authnConfig.NewConfigFromEnv(); err != nil {
 			return nil, err
 		}
+		provider.refresh.interval = provider.AuthenticatorConfig.GetTokenTimeout()
+		provider.ctx, provider.cancel = context.WithCancel(context.Background())
 	case authnModeEnvironment:
 		log.Printf("Info: Conjur provider using environment-based authentication, " +
 			"including credentials stored by `conjur login`")
@@ -268,7 +327,7 @@ func (p *Provider) GetValue(id string) ([]byte, error) {
 	}
 
 	variableID := strings.Join(tokens, ":")
-	secret, err := session.client.RetrieveSecret(variableID)
+	secret, err := p.retrieveSecret(session.client, variableID)
 	if err == nil {
 		return secret, nil
 	}
@@ -277,6 +336,15 @@ func (p *Provider) GetValue(id string) ([]byte, error) {
 	}
 	log.Printf("WARN: Conjur provider could not retrieve variable '%s': %s", variableID, err)
 	return nil, newRetrieveError(p.mode, err)
+}
+
+// retrieveSecret retrieves a secret with client. It takes no lock: the SDK
+// re-reads the token file whenever it has changed, and the authenticator
+// writes that file atomically, so the read never sees a partial write. A
+// request is never blocked by a refresh, and a refresh never waits for a
+// request.
+func (p *Provider) retrieveSecret(client ConjurClient, variableID string) ([]byte, error) {
+	return client.RetrieveSecret(variableID)
 }
 
 // refreshRejected reports whether err, from retrieving a secret, is a 400 caused
@@ -342,9 +410,9 @@ func (p *Provider) conjurClient() (conjurSession, error) {
 	case p.mode == authnModeK8s:
 		// If using the Conjur Kubernetes authenticator, ensure that the
 		// Conjur API is using the current access token
-		client, err := conjurapi.NewClientFromTokenFile(p.Config, authenticatorTokenFile, telemetryData)
+		client, err := p.newK8sTokenClient()
 		if err != nil {
-			log.Fatalf("ERROR: Could not create new Conjur provider: %s", err)
+			return conjurSession{}, err
 		}
 		p.Conjur = client
 	}
@@ -453,95 +521,164 @@ func (p *Provider) setStorageModeAndLoadConfig() (conjurapi.Config, error) {
 // newK8sClient logs in to Conjur with the Kubernetes authenticator, creates a
 // client from the resulting token file and starts the token refresh loop.
 func (p *Provider) newK8sClient() (ConjurClient, error) {
-	conjurAuthenticator, err := authenticator.NewAuthenticator(p.AuthenticatorConfig)
+	conjurAuthenticator, err := p.newAuthenticator(p.AuthenticatorConfig)
 	if err != nil {
 		log.Printf("ERROR: Conjur provider could not retrieve access token using the authenticator client: %s", err)
 		return nil, newK8sAuthenticateError()
 	}
 	p.Authenticator = conjurAuthenticator
 
-	if err = p.fetchAccessToken(); err != nil {
-		log.Printf("ERROR: %s", err)
+	// The provider's context lets Close cut short an authentication that is
+	// still being retried.
+	if err = authenticateWithBackoff(p.ctx, p.Authenticator, p.refresh.newBackOff()); err != nil {
+		log.Printf("ERROR: Conjur provider unable to authenticate; backoff exhausted: %s", err)
 		return nil, newK8sAuthenticateError()
 	}
 
 	// Once the token file has been loaded, create a new instance of the Conjur client
-	client, err := conjurapi.NewClientFromTokenFile(p.Config, authenticatorTokenFile, telemetryData)
+	client, err := p.newK8sTokenClient()
 	if err != nil {
-		log.Printf("ERROR: Could not create new Conjur provider: %s", err)
-		return nil, newClientConfigError()
+		return nil, err
 	}
 
 	// Started only once the client exists, so a failed construction that is
 	// retried never leaves a second refresh loop running.
-	go func() {
-		// Sleep until token needs refresh
-		time.Sleep(p.AuthenticatorConfig.GetTokenTimeout())
-
-		// Authenticate in a loop
-		err := p.fetchAccessTokenLoop()
-
-		// On repeated errors in getting the token, we need to exit the
-		// broker since the provider cannot be used.
-		if err != nil {
-			log.Fatal(err)
-		}
-	}()
-
+	if err = p.startTokenRefresh(); err != nil {
+		return nil, err
+	}
 	return client, nil
 }
 
-// fetchAccessToken uses the Conjur Kubernetes authenticator
-// to authenticate with Conjur and retrieve a new time-limited
-// access token.
-// fetchAccessToken carries out retry with exponential backoff
-func (p *Provider) fetchAccessToken() error {
-	// Configure exponential backoff
-	expBackoff := backoff.NewExponentialBackOff()
-	expBackoff.InitialInterval = 2 * time.Second
-	expBackoff.RandomizationFactor = 0.5
-	expBackoff.Multiplier = 2
-	expBackoff.MaxInterval = 15 * time.Second
-	expBackoff.MaxElapsedTime = 2 * time.Minute
-
-	// Authenticate with retries on failure with exponential backoff
-	err := backoff.Retry(func() error {
-		// Lock the authenticatorMutex
-		p.AuthenticationMutex.Lock()
-		defer p.AuthenticationMutex.Unlock()
-
-		log.Printf("Info: Conjur provider is authenticating ...")
-		if err := p.Authenticator.Authenticate(); err != nil {
-			log.Printf("Info: Conjur provider received an error on authenticate: %s", err.Error())
-			return err
-		}
-
-		return nil
-	}, expBackoff)
-
+// newK8sTokenClient constructs a client from the K8s token file and loads the
+// token into memory. It takes no lock: the authenticator writes the token file
+// atomically, so the file is never read half written. The client reads the file
+// again during a request if it has changed, likewise without a lock.
+func (p *Provider) newK8sTokenClient() (ConjurClient, error) {
+	client, err := p.clientFactory(p.Config, telemetryData)
 	if err != nil {
-		return fmt.Errorf("Error: Conjur provider unable to authenticate; backoff exhausted: %s", err.Error())
+		log.Printf("ERROR: Conjur provider could not create a client from the access token file '%s': %s", p.k8sTokenFile, err)
+		return nil, newClientConfigError()
+	}
+	if err = client.RefreshToken(); err != nil {
+		log.Printf("ERROR: Conjur provider could not load the access token from '%s': %s", p.k8sTokenFile, err)
+		return nil, newK8sAuthenticateError()
+	}
+	return client, nil
+}
+
+// startTokenRefresh starts the token refresh loop, unless the provider has been
+// closed. It is called under initMu, once per successful construction.
+func (p *Provider) startTokenRefresh() error {
+	p.lifeMu.Lock()
+	defer p.lifeMu.Unlock()
+
+	if p.ctx.Err() != nil {
+		log.Printf("WARN: Conjur provider was closed during authentication; not starting the access token refresh")
+		return newK8sAuthenticateError()
 	}
 
+	ctx, cancel := context.WithCancel(p.ctx)
+	done := make(chan struct{})
+	p.loopDone = done
+	conjurAuthenticator, tokenFile, opts := p.Authenticator, p.k8sTokenFile, p.refresh
+	go func() {
+		defer close(done)
+		defer cancel()
+		fetchAccessTokenLoop(ctx, conjurAuthenticator, tokenFile, opts)
+	}()
 	return nil
 }
 
-// fetchAccessTokenLoop runs authenticate in an infinite loop
-// punctuated by by sleeps of duration TokenRefreshTimeout
-func (p *Provider) fetchAccessTokenLoop() error {
-	if p.Authenticator == nil {
-		return errors.New("Error: Conjur Kubernetes authenticator must be instantiated before access token may be refreshed")
+// Close stops the K8s token refresh loop and waits, for at most closeTimeout,
+// until it has returned. No refresh loop is started after Close. Close is
+// idempotent and does nothing in the other modes.
+func (p *Provider) Close() error {
+	p.lifeMu.Lock()
+	if p.cancel == nil {
+		p.lifeMu.Unlock()
+		return nil
+	}
+	p.cancel()
+	done := p.loopDone
+	p.lifeMu.Unlock()
+
+	if done == nil {
+		return nil
+	}
+	timer := time.NewTimer(p.closeTimeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return nil
+	case <-timer.C:
+		log.Printf("WARN: Conjur provider access token refresh did not stop within %s", p.closeTimeout)
+		return fmt.Errorf("conjur provider: access token refresh did not stop within %s", p.closeTimeout)
+	}
+}
+
+// authenticateWithBackoff runs authentication attempts until one succeeds, the
+// backoff stops or ctx is cancelled. No lock is held during an attempt or a
+// backoff wait, and the authenticator writes the token file atomically.
+func authenticateWithBackoff(
+	ctx context.Context,
+	conjurAuthenticator authenticator.Authenticator,
+	expBackoff *backoff.ExponentialBackOff,
+) error {
+	return backoff.RetryNotify(
+		func() error {
+			// Close may have been called during the previous backoff wait.
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			log.Printf("Info: Conjur provider is authenticating ...")
+			return conjurAuthenticator.AuthenticateWithContext(ctx)
+		},
+		backoff.WithContext(expBackoff, ctx),
+		func(err error, next time.Duration) {
+			log.Printf("WARN: Conjur provider could not authenticate, retrying in %s: %s", next, err)
+		},
+	)
+}
+
+// fetchAccessTokenLoop refreshes the access token in tokenFile with
+// conjurAuthenticator every opts.interval, starting one interval from now. A
+// failed or hanging refresh is retried with backoff, round after round, while
+// requests keep using the last token written; it holds no lock, because the
+// authenticator writes the token file atomically (requests never wait for a
+// refresh and a refresh never waits for requests), and it never ends the
+// loop. It returns only when ctx is cancelled.
+func fetchAccessTokenLoop(
+	ctx context.Context,
+	conjurAuthenticator authenticator.Authenticator,
+	tokenFile string,
+	opts refreshOptions,
+) {
+	if conjurAuthenticator == nil {
+		log.Printf("ERROR: Conjur provider cannot refresh the access token in '%s' without a Kubernetes authenticator", tokenFile)
+		return
 	}
 
-	// Fetch the access token in a loop
+	timer := time.NewTimer(opts.interval)
+	defer timer.Stop()
 	for {
-		err := p.fetchAccessToken()
-		if err != nil {
-			return err
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
 		}
 
-		// sleep until token needs refresh
-		time.Sleep(p.AuthenticatorConfig.GetTokenTimeout())
+		for {
+			err := authenticateWithBackoff(ctx, conjurAuthenticator, opts.newBackOff())
+			if ctx.Err() != nil {
+				return
+			}
+			if err == nil {
+				break
+			}
+			log.Printf("WARN: Conjur provider could not refresh the access token in '%s'; "+
+				"backoff exhausted, retrying: %s", tokenFile, err)
+		}
+		timer.Reset(opts.interval)
 	}
 }
 

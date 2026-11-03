@@ -19,11 +19,12 @@ services:
       - 80
     networks:
       default:
-      # IT-03: Conjur is only known as conjur-blocked on this network, which
-      # the test service isn't attached to.
+      # IT-03: Conjur is only known as conjur2 on this network, which the test
+      # service isn't attached to. Conjur's development configuration only
+      # accepts Host names matching /conjur[0-9]*/.
       blocked:
         aliases:
-          - conjur-blocked
+          - conjur2
     volumes:
       - .:/work
     depends_on:
@@ -37,7 +38,7 @@ services:
       SB_RUN_COVERAGE: "true"
       CONJUR_APPLIANCE_URL: http://conjur
       CONJUR_ACCOUNT: dev
-      BLOCKED_CONJUR_APPLIANCE_URL: http://conjur-blocked
+      BLOCKED_CONJUR_APPLIANCE_URL: http://conjur2
     volumes:
       - ./test-coverage:/test-coverage
     depends_on:
@@ -45,4 +46,3 @@ services:
 
 networks:
   blocked:
-    internal: true

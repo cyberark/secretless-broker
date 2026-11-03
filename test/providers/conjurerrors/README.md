@@ -11,12 +11,14 @@ only has `read` on `denied/db-password`.
 
 ## TestIT03_ConjurUnreachable
 
-Conjur is also attached to the `blocked` network, which is `internal` and which
-the test service isn't attached to, as `conjur-blocked`. The provider, pointed
-at `http://conjur-blocked`, reports `retrieve_failed`, telling the operator to
-check the URL and network or VPN connectivity. A service using another provider
-resolves from the same resolver, and the same variable is provided from the
-endpoint that isn't blocked.
+Conjur is also attached, as `conjur2`, to the `blocked` network, which the test
+service isn't attached to. `./start` checks that Conjur works at
+`http://conjur2` on that network, so the provider, pointed at it, fails only
+because of the network rule: Docker's DNS has no record of the name on the test
+service's network. The provider reports `retrieve_failed`, telling the operator
+to check the URL and network or VPN connectivity. A service using another
+provider resolves from the same resolver, and the same variable is provided
+from the endpoint that isn't blocked.
 
 ## TestIT04_VariableNotFound
 

@@ -9,10 +9,14 @@ export CONJUR_DATA_KEY
 docker compose up -d conjur
 docker compose exec -T conjur conjurctl wait -r 240
 
-# IT-03 must fail because of the network rule, not because conjur-blocked
-# doesn't exist: Conjur has to answer there on the blocked network. Any HTTP
-# status will do; curl fails only if it can't connect.
-docker compose exec -T conjur curl -sS -o /dev/null http://conjur-blocked/
+# IT-03 must fail only because of the network rule: on the blocked network,
+# Conjur has to work at http://conjur2, i.e. reject a bad API key with 401.
+status=$(docker compose exec -T conjur curl -s -o /dev/null -w '%{http_code}' \
+  -X POST --data not-an-api-key http://conjur2/authn/dev/host%2Fsecretless/authenticate)
+if [[ "$status" != 401 ]]; then
+  echo "Conjur is not usable at http://conjur2 on the blocked network (HTTP $status)"
+  exit 1
+fi
 
 retrieve_key() {
   docker compose exec -T conjur conjurctl role retrieve-key "$1" | tr -d '\r'
@@ -24,7 +28,7 @@ conjur_port="${conjur_host_port##*:}"
 cat <<ENV > .env
 CONJUR_APPLIANCE_URL=http://localhost:$conjur_port
 CONJUR_ACCOUNT=dev
-BLOCKED_CONJUR_APPLIANCE_URL=http://conjur-blocked
+BLOCKED_CONJUR_APPLIANCE_URL=http://conjur2
 ADMIN_API_KEY=$(retrieve_key dev:user:admin)
 HOST_API_KEY=$(retrieve_key dev:host:secretless)
 ENV

@@ -9,6 +9,11 @@ export CONJUR_DATA_KEY
 docker compose up -d conjur
 docker compose exec -T conjur conjurctl wait -r 240
 
+# IT-03 must fail because of the network rule, not because conjur-blocked
+# doesn't exist: Conjur has to answer there on the blocked network. Any HTTP
+# status will do; curl fails only if it can't connect.
+docker compose exec -T conjur curl -sS -o /dev/null http://conjur-blocked/
+
 retrieve_key() {
   docker compose exec -T conjur conjurctl role retrieve-key "$1" | tr -d '\r'
 }

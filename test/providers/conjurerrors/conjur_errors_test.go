@@ -57,11 +57,22 @@ func TestIT03_ConjurUnreachable(t *testing.T) {
 	require.ErrorAs(t, sdkErr, &urlErr, "the blocked endpoint must fail before Conjur responds")
 
 	useHostIdentity(t, blockedURL)
+
+	t.Run("Reports that Conjur is unreachable", func(t *testing.T) {
+		values, err := newConjurProvider(t).GetValues(grantedVariable)
+
+		require.NoError(t, err)
+		assert.Nil(t, values[grantedVariable].Value)
+		assertFetchError(t, values[grantedVariable].Error, providererrors.ErrRetrieveFailed, "VPN", sdkErr)
+		assert.Contains(t, values[grantedVariable].Error.(*providererrors.CredentialFetchError).Message,
+			"CONJUR_APPLIANCE_URL")
+	})
+
 	resolver := plugin.NewResolver(providers.ProviderFactories, nil, func(format string, args ...interface{}) {
 		t.Errorf("unexpected fatal error: "+format, args...)
 	})
 
-	t.Run("Reports that Conjur is unreachable", func(t *testing.T) {
+	t.Run("Reports that Conjur is unreachable through the resolver", func(t *testing.T) {
 		_, err := resolver.Resolve([]*config_v2.Credential{
 			{Name: "password", From: "conjur", Get: grantedVariable},
 		})
@@ -173,7 +184,9 @@ func assertFetchError(
 	assert.False(t, errors.As(err, &urlErr), "a *url.Error crossed the provider boundary")
 
 	assert.NotContains(t, fetchErr.Message, sdkErr.Error())
-	for _, internal := range []string{"CONJ0", "dial tcp", "no such host", "conjurapi", ".go:"} {
+	for _, internal := range []string{
+		"CONJ0", "Not Found", "Forbidden", `Post "`, "dial tcp", "lookup ", "no such host", "conjurapi", ".go:",
+	} {
 		assert.NotContains(t, fetchErr.Message, internal)
 	}
 }

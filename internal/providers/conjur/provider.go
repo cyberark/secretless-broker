@@ -247,7 +247,7 @@ func (p *Provider) GetValue(id string) ([]byte, error) {
 			})
 			if err != nil {
 				log.Printf("WARN: Conjur provider could not authenticate '%s': %s", p.Username, err)
-				return nil, newAuthenticateError(p.Username, session.config.ApplianceURL, err)
+				return nil, newAuthenticateError(err)
 			}
 			return token, nil
 		}
@@ -276,7 +276,7 @@ func (p *Provider) GetValue(id string) ([]byte, error) {
 		return nil, p.rejectSession(session.client, err)
 	}
 	log.Printf("WARN: Conjur provider could not retrieve variable '%s': %s", variableID, err)
-	return nil, newRetrieveError(variableID, session.config.ApplianceURL, p.mode, err)
+	return nil, newRetrieveError(p.mode, err)
 }
 
 // refreshRejected reports whether err, from retrieving a secret, is a 400 caused

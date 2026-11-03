@@ -60,7 +60,8 @@ func TestConjur_Provider(t *testing.T) {
 		require.NoError(t, err)
 		assert.Nil(t, values["foobar"].Value)
 		fetchErr := assertCredentialFetchError(t, values["foobar"].Error, providererrors.ErrCredentialMissing)
-		assert.Contains(t, fetchErr.Message, "'dev:variable:foobar' was not found")
+		assert.Contains(t, fetchErr.Message, "the Conjur variable was not found")
+		assert.NotContains(t, fetchErr.Message, "foobar", "the variable ID must not reach the client")
 		assert.NotContains(t, fetchErr.Message, "CONJ00076E")
 	})
 
@@ -82,7 +83,7 @@ func TestConjur_Provider_InvalidAPIKey(t *testing.T) {
 
 	for id, message := range map[string]string{
 		"db/password": "Conjur rejected the credentials of the Secretless identity",
-		"accessToken": "Conjur rejected the API key for login 'admin'",
+		"accessToken": "Conjur rejected the API key of the configured login",
 	} {
 		t.Run(id, func(t *testing.T) {
 			values, err := provider.GetValues(id)

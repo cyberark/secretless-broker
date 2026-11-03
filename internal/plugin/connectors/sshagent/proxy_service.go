@@ -157,7 +157,7 @@ func (proxy *proxyService) Start() error {
 				proxy.logger.Debugf("Serving SSH Agent connection on %v", conn.LocalAddr())
 				err := agent.ServeAgent(proxy.keyring, conn)
 				if err != nil && err != io.EOF {
-					logger.Errorf("Failed on handle connection: %s", err)
+					logger.Errorf("Failed on handle connection: %q", err)
 					return
 				}
 

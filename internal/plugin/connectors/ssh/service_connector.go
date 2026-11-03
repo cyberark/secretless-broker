@@ -127,7 +127,7 @@ func (h *ServiceConnector) Connect(
 
 		go func() {
 			for clientRequest := range clientRequests {
-				h.logger.Debugf("Client request : %s", clientRequest.Type)
+				h.logger.Debugf("Client request : %q", clientRequest.Type)
 				ok, err := serverChannel.SendRequest(clientRequest.Type, clientRequest.WantReply, clientRequest.Payload)
 				if err != nil {
 					h.logger.Warnf("Failed to send client request to server channel : %s", err)
@@ -140,7 +140,7 @@ func (h *ServiceConnector) Connect(
 
 		go func() {
 			for serverRequest := range serverRequests {
-				h.logger.Debugf("Server request : %s", serverRequest.Type)
+				h.logger.Debugf("Server request : %q", serverRequest.Type)
 				ok, err := clientChannel.SendRequest(serverRequest.Type, serverRequest.WantReply, serverRequest.Payload)
 				if err != nil {
 					h.logger.Debugf("WARN: Failed to send server request to client channel : %s", err)

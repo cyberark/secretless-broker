@@ -185,7 +185,7 @@ func (proxy *proxyService) ServeHTTP(w gohttp.ResponseWriter, r *gohttp.Request)
 	logger := proxy.logger
 
 	// Log request
-	logMsg := "Got request %v %v %v %v"
+	logMsg := "Got request %q %q %q %q"
 	logger.Debugf(logMsg, r.URL.Path, r.Host, r.Method, r.URL.Hostname())
 
 	// Validate request
@@ -358,7 +358,7 @@ func (proxy *proxyService) handleRequest(
 
 	resp, err := proxy.transport.RoundTrip(r)
 	if err != nil {
-		logger.Debugf("Error: %v\n", err)
+		logger.Debugf("Error: %q\n", err)
 		gohttp.Error(w, upstreamConnectionFailedMessage, 503)
 		return
 	}

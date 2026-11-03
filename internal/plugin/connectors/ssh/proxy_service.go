@@ -129,11 +129,11 @@ func (proxy *proxyService) Start() error {
 			// https://godoc.org/golang.org/x/crypto/ssh#NewServerConn
 			conn, chans, reqs, err := ssh.NewServerConn(nConn, serverConfig)
 			if err != nil {
-				logger.Debugf("Failed to handshake: %s", err)
+				logger.Debugf("Failed to handshake: %q", err)
 				continue
 			}
 			logger.Debugf(
-				"New connection accepted for user %s from %s",
+				"New connection accepted for user %q from %s",
 				conn.User(),
 				conn.RemoteAddr(),
 			)
@@ -141,13 +141,13 @@ func (proxy *proxyService) Start() error {
 			// The incoming Request channel must be serviced.
 			go func() {
 				for req := range reqs {
-					logger.Debugf("Global SSH request : %v", req)
+					logger.Debugf("Global SSH request : %q", req.Type)
 				}
 			}()
 
 			go func() {
 				if err := proxy.handleConnections(chans); err != nil {
-					logger.Errorf("Failed on handle connection: %s", err)
+					logger.Errorf("Failed on handle connection: %q", err)
 					return
 				}
 

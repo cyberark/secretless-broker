@@ -1024,14 +1024,17 @@ func AddHeaderToPacket(sequenceID uint8, restOfPacket []byte) []byte {
 }
 
 // PackAuthSwitchResponse creates an AuthSwitchResponse packet with the provided response data.
+// The returned packet holds a copy of data, so callers passing a secret should
+// Zeroize the packet once it has been written.
 func PackAuthSwitchResponse(authSwitchRequestSequenceID uint8, data []byte) ([]byte, error) {
-	// Create a buffer to write the packet data
-	buffer := new(bytes.Buffer)
+	return AddHeaderToPacket(authSwitchRequestSequenceID, data), nil
+}
 
-	// Write the response data to the buffer
-	buffer.Write(data)
-
-	return AddHeaderToPacket(authSwitchRequestSequenceID, buffer.Bytes()), nil
+// Zeroize overwrites every byte of b with zero.
+func Zeroize(b []byte) {
+	for i := range b {
+		b[i] = 0
+	}
 }
 
 // AuthMoreDataResponse represents a packet sent from the server to request more auth data from the client.
@@ -1100,6 +1103,7 @@ func EncryptPassword(password []byte, seed []byte, pub *rsa.PublicKey) ([]byte, 
 	// For this stage of the authentication, we must use sha1. See
 	// https://github.com/go-sql-driver/mysql/blob/19171b59bf90e6bf7a5bdf979e5e24a84b328b8a/auth.go#L217-L226
 	plain := make([]byte, len(password)+1)
+	defer Zeroize(plain)
 	copy(plain, password)
 	for i := range plain {
 		j := i % len(seed)

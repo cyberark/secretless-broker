@@ -106,8 +106,13 @@ func (h *ServiceConnector) Connect(
 	for newChannel := range h.channels {
 		serverChannel, serverRequests, err := server.OpenChannel(newChannel.ChannelType(), newChannel.ExtraData())
 		if err != nil {
-			sshError := err.(*ssh.OpenChannelError)
-			if err := newChannel.Reject(sshError.Reason, sshError.Message); err != nil {
+			// OpenChannel can also fail with a non-OpenChannelError (e.g. a
+			// closed connection), so don't assume the type.
+			reason, message := ssh.ConnectionFailed, err.Error()
+			if openErr, ok := err.(*ssh.OpenChannelError); ok {
+				reason, message = openErr.Reason, openErr.Message
+			}
+			if err := newChannel.Reject(reason, message); err != nil {
 				h.logger.Errorf("Failed to send new channel rejection : %s", err)
 			}
 			return err

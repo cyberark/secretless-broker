@@ -380,7 +380,7 @@ func (h *AuthenticationHandshake) handleBackendAuthResponse() {
 			if h.clientRequestedSSL() {
 				data, err := protocol.PackAuthSwitchResponse(
 					h.backendConn.sequenceID,
-					append([]byte(h.connectionDetails.Password), 0),
+					append(h.connectionDetails.Password[:len(h.connectionDetails.Password):len(h.connectionDetails.Password)], 0),
 				)
 				if err != nil {
 					h.err = err
@@ -447,7 +447,7 @@ func (h *AuthenticationHandshake) handleBackendAuthResponse() {
 		if authSwitchRequest.PluginName == "mysql_native_password" {
 			salt = salt[:20]
 		}
-		authResponse, err := protocol.CreateAuthResponse(authSwitchRequest.PluginName, []byte(h.connectionDetails.Password), salt)
+		authResponse, err := protocol.CreateAuthResponse(authSwitchRequest.PluginName, h.connectionDetails.Password, salt)
 		if err != nil {
 			return
 		}

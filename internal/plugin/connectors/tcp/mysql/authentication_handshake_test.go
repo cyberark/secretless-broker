@@ -120,7 +120,7 @@ func TestNewAuthenticationHandshake(t *testing.T) {
 	backendConn := NewBackendConnection(&mockNetConn{})
 	connDetails := &ConnectionDetails{
 		Username: "testuser",
-		Password: "testpass",
+		Password: []byte("testpass"),
 	}
 
 	handshake := NewAuthenticationHandshake(clientConn, backendConn, connDetails)

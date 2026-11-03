@@ -685,8 +685,8 @@ func CreateAuthResponse(authPlugin string, password []byte, salt []byte) ([]byte
 // salt from the server, and a username / password, and uses the salt
 // from the server handshake to inject the username / password credentials into
 // the client handshake response
-func InjectCredentials(authPlugin string, clientHandshake *HandshakeResponse41, salt []byte, username string, password string) (err error) {
-	authResponse, err := CreateAuthResponse(authPlugin, []byte(password), salt)
+func InjectCredentials(authPlugin string, clientHandshake *HandshakeResponse41, salt []byte, username string, password []byte) (err error) {
+	authResponse, err := CreateAuthResponse(authPlugin, password, salt)
 	if err != nil {
 		return
 	}
@@ -1096,7 +1096,7 @@ func PackAuthEncryptedPasswordResponse(sequenceID uint8, encPwd []byte) []byte {
 }
 
 // EncryptPassword encrypts a password using the provided seed and public key.
-func EncryptPassword(password string, seed []byte, pub *rsa.PublicKey) ([]byte, error) {
+func EncryptPassword(password []byte, seed []byte, pub *rsa.PublicKey) ([]byte, error) {
 	// For this stage of the authentication, we must use sha1. See
 	// https://github.com/go-sql-driver/mysql/blob/19171b59bf90e6bf7a5bdf979e5e24a84b328b8a/auth.go#L217-L226
 	plain := make([]byte, len(password)+1)

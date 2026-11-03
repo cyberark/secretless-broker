@@ -22,7 +22,7 @@ type ConnectionDetails struct {
 	Host       string
 	Port       string
 	Username   string
-	Password   string
+	Password   []byte
 	Database   string
 	Options    map[string]string
 	SSLOptions map[string]string
@@ -73,7 +73,7 @@ func NewConnectionDetails(options map[string][]byte) (*ConnectionDetails, error)
 	}
 
 	if len(options["password"]) > 0 {
-		connectionDetails.Password = string(options["password"])
+		connectionDetails.Password = options["password"]
 	}
 
 	if len(options["database"]) > 0 {

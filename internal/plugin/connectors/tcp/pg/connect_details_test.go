@@ -20,7 +20,7 @@ func TestExpectedFields(t *testing.T) {
 		// file deepcode ignore NoHardcodedCredentials/test: This is a test file
 		Username: "myusername",
 		// file deepcode ignore HardcodedPassword/test: This is a test file
-		Password: "mypassword",
+		Password: []byte("mypassword"),
 		Options:  map[string]string{},
 		SSLOptions: map[string]string{
 			"host": "myhost",
@@ -53,7 +53,7 @@ func TestSSLOptions(t *testing.T) {
 		Host:     "myhost",
 		Port:     "1234",
 		Username: "myusername",
-		Password: "mypassword",
+		Password: []byte("mypassword"),
 		Options:  map[string]string{},
 		SSLOptions: map[string]string{
 			"host":        "myhost",
@@ -84,7 +84,7 @@ func TestDefaultPort(t *testing.T) {
 		Host:     "myhost",
 		Port:     DefaultPostgresPort,
 		Username: "myusername",
-		Password: "mypassword",
+		Password: []byte("mypassword"),
 		Options:  map[string]string{},
 		SSLOptions: map[string]string{
 			"host": "myhost",

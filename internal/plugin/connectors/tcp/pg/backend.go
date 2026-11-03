@@ -114,7 +114,7 @@ func (s *SingleUseConnector) ConnectToBackend() error {
 
 	err = protocol.HandleAuthenticationRequest(
 		s.connectionDetails.Username,
-		s.connectionDetails.Password,
+		string(s.connectionDetails.Password),
 		s.backendConn)
 	if err != nil {
 		return err

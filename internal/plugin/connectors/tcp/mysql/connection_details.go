@@ -20,7 +20,7 @@ var sslOptions = []string{
 type ConnectionDetails struct {
 	Host       string
 	Options    map[string]string
-	Password   string
+	Password   []byte
 	Port       uint
 	SSLOptions map[string]string
 	Username   string
@@ -52,7 +52,7 @@ func NewConnectionDetails(credentials map[string][]byte) (
 	}
 
 	if len(credentials["password"]) > 0 {
-		connDetails.Password = string(credentials["password"])
+		connDetails.Password = credentials["password"]
 	}
 
 	if len(credentials["database"]) > 0 {

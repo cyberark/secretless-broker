@@ -23,7 +23,7 @@ func TestExpectedFields(t *testing.T) {
 			"sslmode": "disable",
 		},
 		// file deepcode ignore HardcodedPassword: This is a test file
-		Password: "mypassword",
+		Password: []byte("mypassword"),
 		Port:     1234,
 		// file deepcode ignore NoHardcodedCredentials: This is a test file
 		Username: "myusername",
@@ -48,7 +48,7 @@ func TestDefaultPort(t *testing.T) {
 		Host:     "myhost",
 		Port:     DefaultMySQLPort,
 		Username: "myusername",
-		Password: "mypassword",
+		Password: []byte("mypassword"),
 		Options:  map[string]string{},
 		SSLOptions: map[string]string{
 			"host": "myhost",

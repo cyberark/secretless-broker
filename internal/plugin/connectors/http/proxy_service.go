@@ -248,13 +248,14 @@ func (proxy *proxyService) ServeHTTP(w gohttp.ResponseWriter, r *gohttp.Request)
 		if errors.As(err, &cfe) {
 			if cfe == nil {
 				// A typed-nil error panics in Error(), which would drop the connection.
-				gohttp.Error(w, "credential fetch failed", 500)
+				gohttp.Error(w, credentialFetchFailedMessage, 500)
 				return
 			}
 			proxy.writeCredentialFetchError(w, cfe)
 			return
 		}
-		gohttp.Error(w, err.Error(), 500)
+		logger.Debugf("Credential retrieval failed: %q", err)
+		gohttp.Error(w, credentialFetchFailedMessage, 500)
 		return
 	}
 
@@ -262,7 +263,8 @@ func (proxy *proxyService) ServeHTTP(w gohttp.ResponseWriter, r *gohttp.Request)
 
 	err = subservice.Connector.Connect(r, creds)
 	if err != nil {
-		gohttp.Error(w, err.Error(), 500)
+		logger.Debugf("Failed to prepare upstream request: %q", err)
+		gohttp.Error(w, prepareRequestFailedMessage, 500)
 		return
 	}
 
@@ -290,6 +292,14 @@ func (proxy *proxyService) validateProxyServerRules(
 
 	return true
 }
+
+// Generic messages returned to clients in place of backend, provider or
+// internal error text. The original errors are logged at DEBUG.
+const (
+	credentialFetchFailedMessage    = "credential fetch failed"
+	prepareRequestFailedMessage     = "failed to prepare upstream request"
+	upstreamConnectionFailedMessage = "upstream connection failed"
+)
 
 // credentialFetchErrorBody pins the JSON contract returned to callers, so
 // fields added to CredentialFetchError later are not exposed by accident.
@@ -349,7 +359,7 @@ func (proxy *proxyService) handleRequest(
 	resp, err := proxy.transport.RoundTrip(r)
 	if err != nil {
 		logger.Debugf("Error: %v\n", err)
-		gohttp.Error(w, err.Error(), 503)
+		gohttp.Error(w, upstreamConnectionFailedMessage, 503)
 		return
 	}
 

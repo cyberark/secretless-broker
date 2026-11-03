@@ -69,7 +69,7 @@ func TestForceSSL(t *testing.T) {
 			"certificate not included proxy bundle",
 			serverCertExcluded,
 			serverKeyExcluded,
-			"x509: certificate signed by unknown authority",
+			"upstream connection failed",
 		},
 	}
 

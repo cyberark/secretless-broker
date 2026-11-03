@@ -1,0 +1,25 @@
+#!/bin/bash -ex
+
+./stop
+
+# Throwaway data key, generated per run so no key is committed to the repo
+CONJUR_DATA_KEY=$(docker run --rm cyberark/conjur data-key generate)
+export CONJUR_DATA_KEY
+
+docker compose up -d conjur
+docker compose exec -T conjur conjurctl wait -r 240
+
+retrieve_key() {
+  docker compose exec -T conjur conjurctl role retrieve-key "$1" | tr -d '\r'
+}
+
+conjur_host_port=$(docker compose port conjur 80)
+conjur_port="${conjur_host_port##*:}"
+
+cat <<ENV > .env
+CONJUR_APPLIANCE_URL=http://localhost:$conjur_port
+CONJUR_ACCOUNT=dev
+BLOCKED_CONJUR_APPLIANCE_URL=http://conjur-blocked
+ADMIN_API_KEY=$(retrieve_key dev:user:admin)
+HOST_API_KEY=$(retrieve_key dev:host:secretless)
+ENV

@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+
+	"github.com/cyberark/secretless-broker/internal"
 )
 
 func TestExpectedFields(t *testing.T) {
@@ -124,4 +126,24 @@ func TestAddress(t *testing.T) {
 	if err == nil {
 		assert.EqualValues(t, "myhost2:12345", (*actualConnDetails).Address())
 	}
+}
+
+func TestZeroizeCredentialsClearsPassword(t *testing.T) {
+	credentials := map[string][]byte{
+		"host":     []byte("myhost"),
+		"username": []byte("myuser"),
+		"password": []byte("s3cret"),
+		"sslkey":   []byte("mykey"),
+	}
+
+	connDetails, err := NewConnectionDetails(credentials)
+	assert.Nil(t, err)
+
+	// The caller's map must keep every key so ZeroizeCredentials can reach them.
+	assert.Contains(t, credentials, "password")
+	assert.Contains(t, credentials, "sslkey")
+
+	internal.ZeroizeCredentials(credentials)
+
+	assert.Equal(t, make([]byte, len("s3cret")), connDetails.Password)
 }

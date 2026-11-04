@@ -254,7 +254,7 @@ func (proxy *proxyService) ServeHTTP(w gohttp.ResponseWriter, r *gohttp.Request)
 			proxy.writeCredentialFetchError(w, cfe)
 			return
 		}
-		logger.Debugf("Credential retrieval failed: %q", err)
+		logger.Errorf("Credential retrieval failed: %q", err)
 		gohttp.Error(w, credentialFetchFailedMessage, 500)
 		return
 	}
@@ -263,7 +263,7 @@ func (proxy *proxyService) ServeHTTP(w gohttp.ResponseWriter, r *gohttp.Request)
 
 	err = subservice.Connector.Connect(r, creds)
 	if err != nil {
-		logger.Debugf("Failed to prepare upstream request: %q", err)
+		logger.Errorf("Failed to prepare upstream request: %q", err)
 		gohttp.Error(w, prepareRequestFailedMessage, 500)
 		return
 	}
@@ -294,7 +294,7 @@ func (proxy *proxyService) validateProxyServerRules(
 }
 
 // Generic messages returned to clients in place of backend, provider or
-// internal error text. The original errors are logged at DEBUG.
+// internal error text. The original errors are logged at ERROR.
 const (
 	credentialFetchFailedMessage    = "credential fetch failed"
 	prepareRequestFailedMessage     = "failed to prepare upstream request"
@@ -358,7 +358,7 @@ func (proxy *proxyService) handleRequest(
 
 	resp, err := proxy.transport.RoundTrip(r)
 	if err != nil {
-		logger.Debugf("Error: %q\n", err)
+		logger.Errorf("Upstream request failed: %q", err)
 		gohttp.Error(w, upstreamConnectionFailedMessage, 503)
 		return
 	}

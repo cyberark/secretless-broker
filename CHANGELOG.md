@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 - The http connector now sends generic client-facing errors (e.g. "upstream
   connection failed") for credential retrieval, request preparation and
   upstream connection failures, instead of provider or internal error text.
-  The original error is logged at DEBUG. The database connectors still relay
+  The original error is logged at ERROR. The database connectors still relay
   backend errors, because a client that reaches the broker already holds a
   backend session (CNJR-13758).
 - The `CredentialFetchError` messages no longer include the Conjur variable

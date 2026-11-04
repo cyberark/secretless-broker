@@ -346,10 +346,11 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
-// newDebugLogCapture returns a DEBUG-level logger and the buffer it writes to.
-func newDebugLogCapture() (apilog.Logger, *syncBuffer) {
+// newLogCapture returns a logger with debug disabled and the buffer it writes to,
+// so tests show that the entries are visible without DEBUG.
+func newLogCapture() (apilog.Logger, *syncBuffer) {
 	buf := &syncBuffer{}
-	return log.NewWithOptions(buf, "test", true), buf
+	return log.NewWithOptions(buf, "test", false), buf
 }
 
 // failingConnector always fails to authenticate the request.
@@ -608,10 +609,10 @@ func TestCredentialFetchError_RepeatedRequests_NoReset(t *testing.T) {
 
 // TestNonCredentialFetchError_Sanitized verifies that errors from providers
 // that do not return CredentialFetchError are replaced by a generic message
-// and logged server-side.
+// and logged server-side at ERROR.
 func TestNonCredentialFetchError_Sanitized(t *testing.T) {
 	err := errors.New("ERROR: Resolving credentials from provider 'env' failed: env cannot find environment variable 'TOKEN'")
-	logger, logs := newDebugLogCapture()
+	logger, logs := newLogCapture()
 	p := startProxyWith(t, func() (map[string][]byte, error) {
 		return nil, err
 	}, nil, logger)
@@ -630,7 +631,7 @@ func TestNonCredentialFetchError_Sanitized(t *testing.T) {
 // Connector is not exposed to the client.
 func TestConnectorConnectError_Sanitized(t *testing.T) {
 	err := errors.New("vault token s.abc123SECRET rejected by https://vault.internal:8200")
-	logger, logs := newDebugLogCapture()
+	logger, logs := newLogCapture()
 	p := startProxyWith(t, func() (map[string][]byte, error) {
 		return map[string][]byte{"k": []byte("v")}, nil
 	}, &failingConnector{err: err}, logger)
@@ -648,7 +649,7 @@ func TestConnectorConnectError_Sanitized(t *testing.T) {
 // TestRoundTripError_Sanitized verifies that an upstream transport error
 // (which embeds the upstream address) is not exposed to the client.
 func TestRoundTripError_Sanitized(t *testing.T) {
-	logger, logs := newDebugLogCapture()
+	logger, logs := newLogCapture()
 	p := startProxyWith(t, func() (map[string][]byte, error) {
 		return map[string][]byte{"k": []byte("v")}, nil
 	}, nil, logger)

@@ -1,0 +1,48 @@
+services:
+  pg:
+    image: postgres:15
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: password
+      POSTGRES_PASSWORD: SuperSecure
+
+  conjur:
+    image: cyberark/conjur:latest
+    command: server -a dev -f /work/conjur.yml
+    environment:
+      DATABASE_URL: postgres://postgres:SuperSecure@pg/postgres
+      CONJUR_DATA_KEY: ${CONJUR_DATA_KEY:-} # exported by ./start
+      # IT-06: host access tokens expire after 5 seconds, so the test can let
+      # one expire. Must match hostTokenTTL in conjur_errors_test.go.
+      CONJUR_HOST_AUTHORIZATION_TOKEN_TTL: 5
+      RAILS_ENV: development
+    ports:
+      - 80
+    networks:
+      default:
+      # IT-03: Conjur is only known as conjur2 on this network, which the test
+      # service isn't attached to. Conjur's development configuration only
+      # accepts Host names matching /conjur[0-9]*/.
+      blocked:
+        aliases:
+          - conjur2
+    volumes:
+      - .:/work
+    depends_on:
+      - pg
+
+  test:
+    image: secretless-dev
+    command: go test -race -tags integration -v -covermode=atomic -coverpkg="../../../..." -coverprofile="/test-coverage/cover.out" ./test/providers/conjurerrors
+    user: secretless
+    environment:
+      SB_RUN_COVERAGE: "true"
+      CONJUR_APPLIANCE_URL: http://conjur
+      CONJUR_ACCOUNT: dev
+      BLOCKED_CONJUR_APPLIANCE_URL: http://conjur2
+    volumes:
+      - ./test-coverage:/test-coverage
+    depends_on:
+      - conjur
+
+networks:
+  blocked:

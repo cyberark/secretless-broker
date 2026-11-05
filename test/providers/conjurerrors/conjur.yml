@@ -1,0 +1,23 @@
+- !host secretless
+
+- !policy
+  id: granted
+  body:
+    - !variable db-password
+
+- !policy
+  id: denied
+  body:
+    - !variable db-password
+
+- !permit
+  role: !host secretless
+  privileges: [ read, execute ]
+  resource: !variable granted/db-password
+
+# IT-05: the host can see the variable, but has no execute grant to fetch its
+# value.
+- !permit
+  role: !host secretless
+  privileges: [ read ]
+  resource: !variable denied/db-password

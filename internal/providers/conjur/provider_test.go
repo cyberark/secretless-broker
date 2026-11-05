@@ -525,6 +525,20 @@ func TestGetValues_RetrieveErrors(t *testing.T) {
 			messageSubstring: "could not connect to Conjur while",
 		},
 		{
+			description: "DNS resolution failure",
+			err: &url.Error{
+				Op:  "Post",
+				URL: testApplianceURL + "/authn/dev/admin/authenticate",
+				Err: &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{
+					Err:        "no such host",
+					Name:       "conjur.example.com",
+					IsNotFound: true,
+				}},
+			},
+			expectedCode:     providererrors.ErrRetrieveFailed,
+			messageSubstring: "network or VPN connectivity",
+		},
+		{
 			description:      "401 unauthorized",
 			err:              &response.ConjurError{Code: http.StatusUnauthorized, Message: "Unauthorized"},
 			expectedCode:     providererrors.ErrAuthFailed,
@@ -999,6 +1013,63 @@ func TestGetValues_RealClient(t *testing.T) {
 	})
 }
 
+// TestGetValues_RealClient_ReauthenticatesAfterTokenExpiry checks that, in the
+// API key mode, an access token whose TTL elapses between requests is replaced
+// by logging in again, with no error reaching the caller.
+func TestGetValues_RealClient_ReauthenticatesAfterTokenExpiry(t *testing.T) {
+	// Each token was issued most of its lifetime ago, so the SDK refreshes it
+	// before the next request.
+	tokens := make([][]byte, 2)
+	for i := range tokens {
+		tokens[i] = accessTokenWithClaims(t, map[string]interface{}{
+			"sub": "admin",
+			"iat": time.Now().Add(-8 * time.Minute).Unix(),
+			"exp": time.Now().Add(time.Minute).Unix(),
+			"jti": i,
+		})
+	}
+	var logins atomic.Int32
+	var mu sync.Mutex
+	usedTokens := map[string]bool{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/authn/dev/admin/authenticate":
+			login := int(logins.Add(1))
+			if login > len(tokens) {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.Write(tokens[login-1])
+		case "/secrets/dev/variable/db-password":
+			mu.Lock()
+			defer mu.Unlock()
+			// Each token expires after its first use, as a Conjur token does
+			// once its TTL elapses, so reusing it is rejected.
+			authorization := r.Header.Get("Authorization")
+			if usedTokens[authorization] {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			usedTokens[authorization] = true
+			w.Write([]byte("s3cr3t"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	setTestEnv(t, server.URL, map[string]string{
+		"CONJUR_AUTHN_LOGIN":   "admin",
+		"CONJUR_AUTHN_API_KEY": "api-key",
+	})
+	provider, err := ProviderFactory(plugin_v1.ProviderOptions{Name: "conjur"})
+	require.NoError(t, err)
+
+	testutils.CanProvide(provider, "db-password", "s3cr3t")(t)
+	testutils.CanProvide(provider, "db-password", "s3cr3t")(t)
+
+	assert.Equal(t, int32(2), logins.Load())
+}
+
 func TestProvider_LazyClientInit_ConfigInvalid(t *testing.T) {
 	t.Run("configuration cannot be loaded", func(t *testing.T) {
 		setTestEnv(t, testApplianceURL, nil)
@@ -1064,7 +1135,15 @@ func TestProvider_newClient_ReturnsNilOnError(t *testing.T) {
 func accessToken(t *testing.T, subject string) []byte {
 	t.Helper()
 
-	payload, err := json.Marshal(map[string]interface{}{"sub": subject, "iat": time.Now().Unix()})
+	return accessTokenWithClaims(t, map[string]interface{}{"sub": subject, "iat": time.Now().Unix()})
+}
+
+// accessTokenWithClaims returns a Conjur access token with the given payload
+// claims.
+func accessTokenWithClaims(t *testing.T, claims map[string]interface{}) []byte {
+	t.Helper()
+
+	payload, err := json.Marshal(claims)
 	require.NoError(t, err)
 	token, err := json.Marshal(map[string]string{
 		"protected": base64.StdEncoding.EncodeToString([]byte("{}")),

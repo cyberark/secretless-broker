@@ -6,15 +6,25 @@
 CONJUR_DATA_KEY=$(docker run --rm cyberark/conjur data-key generate)
 export CONJUR_DATA_KEY
 
+# Throwaway certificate for the TLS front end. The Conjur provider refuses a
+# non-https appliance URL, and Conjur OSS only serves plain HTTP. The name
+# conjur2 is the one the front end has on the blocked network (IT-03).
+rm -rf conjur-tls-certs
+../../util/conjur-tls/gen-certs conjur-tls-certs conjur2
+
 docker compose up -d conjur
 docker compose exec -T conjur conjurctl wait -r 240
+docker compose up -d conjur-tls
 
 # IT-03 must fail only because of the network rule: on the blocked network,
-# Conjur has to work at http://conjur2, i.e. reject a bad API key with 401.
-status=$(docker compose exec -T conjur curl -s -o /dev/null -w '%{http_code}' \
-  -X POST --data not-an-api-key http://conjur2/authn/dev/host%2Fsecretless/authenticate)
+# Conjur has to work at https://conjur2, i.e. reject a bad API key with 401.
+# The check runs from the conjur-tls container, which is on both networks, and
+# trusts the generated certificate.
+status=$(docker compose exec -T conjur-tls curl -s -o /dev/null -w '%{http_code}' \
+  --cacert /tls/conjur.pem \
+  -X POST --data not-an-api-key https://conjur2/authn/dev/host%2Fsecretless/authenticate)
 if [[ "$status" != 401 ]]; then
-  echo "Conjur is not usable at http://conjur2 on the blocked network (HTTP $status)"
+  echo "Conjur is not usable at https://conjur2 on the blocked network (HTTP $status)"
   exit 1
 fi
 
@@ -22,13 +32,14 @@ retrieve_key() {
   docker compose exec -T conjur conjurctl role retrieve-key "$1" | tr -d '\r'
 }
 
-conjur_host_port=$(docker compose port conjur 80)
-conjur_port="${conjur_host_port##*:}"
+conjur_tls_host_port=$(docker compose port conjur-tls 443)
+conjur_tls_port="${conjur_tls_host_port##*:}"
 
 cat <<ENV > .env
-CONJUR_APPLIANCE_URL=http://localhost:$conjur_port
+CONJUR_APPLIANCE_URL=https://localhost:$conjur_tls_port
+CONJUR_CERT_FILE=$(pwd)/conjur-tls-certs/conjur.pem
 CONJUR_ACCOUNT=dev
-BLOCKED_CONJUR_APPLIANCE_URL=http://conjur2
+BLOCKED_CONJUR_APPLIANCE_URL=https://conjur2
 ADMIN_API_KEY=$(retrieve_key dev:user:admin)
 HOST_API_KEY=$(retrieve_key dev:host:secretless)
 ENV

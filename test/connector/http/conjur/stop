@@ -1,6 +1,7 @@
 #!/bin/bash -e
 
 ../../../util/stop
+rm -rf conjur-tls-certs
 
 # Only include Secretless Broker source in coverage report.
 cov_file="test-coverage/cover.out"

@@ -1,0 +1,32 @@
+#!/bin/bash -e
+#
+# Generates a throwaway self-signed certificate for the TLS front end of the
+# Conjur test servers. Run per test run by ./start, so no key is committed.
+#
+# usage: gen-certs DIR [EXTRA_DNS_NAME...]
+#   writes DIR/conjur.pem and DIR/conjur-key.pem
+
+dir="${1:?usage: gen-certs DIR [EXTRA_DNS_NAME...]}"
+shift
+mkdir -p "$dir"
+
+san='DNS:conjur-tls,DNS:localhost,IP:127.0.0.1'
+for name in "$@"; do
+  san="$san,DNS:$name"
+done
+
+# The certificate must name every host the tests reach Conjur by: the compose
+# service name (from containers) and localhost (from the host).
+openssl req \
+  -x509 \
+  -newkey rsa:2048 \
+  -keyout "$dir/conjur-key.pem" \
+  -out "$dir/conjur.pem" \
+  -subj '/CN=conjur-tls' \
+  -addext "subjectAltName = $san" \
+  -nodes \
+  -days 2 2>/dev/null
+
+# The certificate is public. The key is only read by nginx, as root.
+chmod 644 "$dir/conjur.pem"
+chmod 600 "$dir/conjur-key.pem"

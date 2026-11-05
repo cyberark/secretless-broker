@@ -6,15 +6,23 @@
 CONJUR_DATA_KEY=$(docker run --rm cyberark/conjur data-key generate)
 export CONJUR_DATA_KEY
 
+# Throwaway certificate for the TLS front end. The Conjur provider refuses a
+# non-https appliance URL, and Conjur OSS only serves plain HTTP.
+rm -rf conjur-tls-certs
+../../../util/conjur-tls/gen-certs conjur-tls-certs
+
 docker compose build
 docker compose up -d conjur
 docker compose exec -T conjur conjurctl wait -r 240
+docker compose up -d conjur-tls
 
 admin_api_key=$(docker compose exec -T conjur conjurctl role retrieve-key dev:user:admin | tr -d '\r')
 export CONJUR_AUTHN_API_KEY=$admin_api_key
 
 conjur_host_port=$(docker compose port conjur 80)
 conjur_port="${conjur_host_port##*:}"
+conjur_tls_host_port=$(docker compose port conjur-tls 443)
+conjur_tls_port="${conjur_tls_host_port##*:}"
 
 # Remove files from tmp but avoid recreating the folder to
 # avoid cache busting
@@ -22,7 +30,9 @@ mkdir -p tmp
 rm -rf tmp/*
 
 cat <<ENV > .env
-CONJUR_APPLIANCE_URL=http://localhost:$conjur_port
+CONJUR_APPLIANCE_URL=https://localhost:$conjur_tls_port
+CONJUR_CERT_FILE=$(pwd)/conjur-tls-certs/conjur.pem
+CONJUR_HTTP_URL=http://localhost:$conjur_port
 CONJUR_ACCOUNT=dev
 CONJUR_AUTHN_LOGIN=admin
 CONJUR_AUTHN_API_KEY=$admin_api_key

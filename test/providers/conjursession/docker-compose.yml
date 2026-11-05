@@ -43,15 +43,30 @@ services:
       - pg
       - keycloak
 
+  # The Conjur provider only talks to an https:// appliance URL. Conjur OSS
+  # serves plain HTTP, so nginx terminates TLS in front of it.
+  conjur-tls:
+    image: nginx:stable-alpine
+    ports:
+      - 443
+    volumes:
+      - ../../util/conjur-tls/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./conjur-tls-certs:/tls:ro
+    depends_on:
+      - conjur
+
   test:
     image: secretless-dev
     command: go test -tags integration -v -covermode=atomic -coverpkg="../../../..." -coverprofile="/test-coverage/cover.out" ./test/providers/conjursession
     user: secretless
     environment:
       SB_RUN_COVERAGE: "true"
-      CONJUR_APPLIANCE_URL: http://conjur
+      CONJUR_APPLIANCE_URL: https://conjur-tls
+      CONJUR_CERT_FILE: /tls/conjur.pem
       OIDC_IDP_URL: http://keycloak:8080
     volumes:
       - ./test-coverage:/test-coverage
+      - ./conjur-tls-certs:/tls:ro
     depends_on:
       - conjur
+      - conjur-tls

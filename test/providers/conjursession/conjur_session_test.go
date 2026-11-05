@@ -177,6 +177,7 @@ func authenticate(t *testing.T, applianceURL, login, apiKey string) []byte {
 	client, err := conjurapi.NewClientFromKey(
 		conjurapi.Config{
 			ApplianceURL:      applianceURL,
+			SSLCertPath:       os.Getenv("CONJUR_CERT_FILE"),
 			Account:           account,
 			CredentialStorage: conjurapi.CredentialStorageNone,
 		},
@@ -195,6 +196,7 @@ func addSecret(t *testing.T, applianceURL, apiKey string) {
 	client, err := conjurapi.NewClientFromKey(
 		conjurapi.Config{
 			ApplianceURL:      applianceURL,
+			SSLCertPath:       os.Getenv("CONJUR_CERT_FILE"),
 			Account:           account,
 			CredentialStorage: conjurapi.CredentialStorageNone,
 		},

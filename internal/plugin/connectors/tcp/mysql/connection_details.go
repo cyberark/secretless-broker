@@ -15,12 +15,27 @@ var sslOptions = []string{
 	"sslcert",
 }
 
+// consumedOptions are the credential keys NewConnectionDetails reads into
+// dedicated fields; any other key is passed through as a connection option.
+var consumedOptions = map[string]bool{
+	"host":        true,
+	"port":        true,
+	"username":    true,
+	"password":    true,
+	"database":    true,
+	"sslhost":     true,
+	"sslrootcert": true,
+	"sslmode":     true,
+	"sslkey":      true,
+	"sslcert":     true,
+}
+
 // ConnectionDetails stores the connection info to the real backend database.
 // These values are pulled from the SingleUseConnector credentials config
 type ConnectionDetails struct {
 	Host       string
 	Options    map[string]string
-	Password   string
+	Password   []byte
 	Port       uint
 	SSLOptions map[string]string
 	Username   string
@@ -52,7 +67,7 @@ func NewConnectionDetails(credentials map[string][]byte) (
 	}
 
 	if len(credentials["password"]) > 0 {
-		connDetails.Password = string(credentials["password"])
+		connDetails.Password = credentials["password"]
 	}
 
 	if len(credentials["database"]) > 0 {
@@ -63,17 +78,15 @@ func NewConnectionDetails(credentials map[string][]byte) (
 		if len(credentials[sslOption]) > 0 {
 			connDetails.SSLOptions[sslOption] = string(credentials[sslOption])
 		}
-		delete(credentials, sslOption)
 	}
 
-	delete(credentials, "host")
-	delete(credentials, "port")
-	delete(credentials, "username")
-	delete(credentials, "password")
-	delete(credentials, "database")
-
+	// credentials is the caller's map, which it zeroizes after connecting, so
+	// it must keep every key. Skip the consumed ones here instead of
+	// deleting them.
 	for k, v := range credentials {
-		connDetails.Options[k] = string(v)
+		if !consumedOptions[k] {
+			connDetails.Options[k] = string(v)
+		}
 	}
 
 	return connDetails, nil

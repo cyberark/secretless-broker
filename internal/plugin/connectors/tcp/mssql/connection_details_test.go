@@ -15,7 +15,7 @@ type args struct {
 var defaultConnectionDetails = &ConnectionDetails{
 	// deepcode ignore NoHardcodedCredentials: This is a test file
 	Username: "herp",
-	Password: "derp",
+	Password: []byte("derp"),
 	Host:     "0.0.0.0",
 	Port:     1234,
 	SSLParams: map[string]string{

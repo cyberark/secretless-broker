@@ -194,7 +194,7 @@ func TestConnectionDetails_OptionsHandling(t *testing.T) {
 			Host:     "localhost",
 			Port:     "5432",
 			Username: "testuser",
-			Password: "testpass",
+			Password: []byte("testpass"),
 			Options: map[string]string{
 				"application_name": "backend_app",
 				"client_encoding":  "LATIN1",
@@ -234,7 +234,7 @@ func TestConnectionDetails_EmptyCredentials(t *testing.T) {
 				Host:     "localhost",
 				Port:     "5432",
 				Username: "",
-				Password: "testpass",
+				Password: []byte("testpass"),
 			},
 			shouldError: true,
 		},
@@ -244,7 +244,7 @@ func TestConnectionDetails_EmptyCredentials(t *testing.T) {
 				Host:     "localhost",
 				Port:     "5432",
 				Username: "testuser",
-				Password: "",
+				Password: []byte(""),
 			},
 			shouldError: true,
 		},
@@ -254,7 +254,7 @@ func TestConnectionDetails_EmptyCredentials(t *testing.T) {
 				Host:     "localhost",
 				Port:     "5432",
 				Username: "testuser",
-				Password: "testpass",
+				Password: []byte("testpass"),
 			},
 			shouldError: false,
 		},
@@ -263,7 +263,7 @@ func TestConnectionDetails_EmptyCredentials(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			if tt.shouldError {
-				assert.True(t, tt.details.Username == "" || tt.details.Password == "")
+				assert.True(t, tt.details.Username == "" || len(tt.details.Password) == 0)
 			} else {
 				assert.NotEmpty(t, tt.details.Username)
 				assert.NotEmpty(t, tt.details.Password)

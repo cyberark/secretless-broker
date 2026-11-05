@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+
+	"github.com/cyberark/secretless-broker/internal"
 )
 
 func TestExpectedFields(t *testing.T) {
@@ -20,7 +22,7 @@ func TestExpectedFields(t *testing.T) {
 		// file deepcode ignore NoHardcodedCredentials/test: This is a test file
 		Username: "myusername",
 		// file deepcode ignore HardcodedPassword/test: This is a test file
-		Password: "mypassword",
+		Password: []byte("mypassword"),
 		Options:  map[string]string{},
 		SSLOptions: map[string]string{
 			"host": "myhost",
@@ -53,7 +55,7 @@ func TestSSLOptions(t *testing.T) {
 		Host:     "myhost",
 		Port:     "1234",
 		Username: "myusername",
-		Password: "mypassword",
+		Password: []byte("mypassword"),
 		Options:  map[string]string{},
 		SSLOptions: map[string]string{
 			"host":        "myhost",
@@ -84,7 +86,7 @@ func TestDefaultPort(t *testing.T) {
 		Host:     "myhost",
 		Port:     DefaultPostgresPort,
 		Username: "myusername",
-		Password: "mypassword",
+		Password: []byte("mypassword"),
 		Options:  map[string]string{},
 		SSLOptions: map[string]string{
 			"host": "myhost",
@@ -207,4 +209,25 @@ func TestNoDatabaseCredentialLeavesFieldEmpty(t *testing.T) {
 	if err == nil {
 		assert.Empty(t, cd.Database)
 	}
+}
+
+func TestZeroizeCredentialsClearsPassword(t *testing.T) {
+	options := map[string][]byte{
+		"host":             []byte("myhost"),
+		"username":         []byte("myuser"),
+		"password":         []byte("s3cret"),
+		"sslkey":           []byte("mykey"),
+		"application_name": []byte("myapp"),
+	}
+
+	cd, err := NewConnectionDetails(options)
+	assert.Nil(t, err)
+
+	// The caller's map must keep every key so ZeroizeCredentials can reach them.
+	assert.Contains(t, options, "password")
+	assert.Contains(t, options, "sslkey")
+
+	internal.ZeroizeCredentials(options)
+
+	assert.Equal(t, make([]byte, len("s3cret")), cd.Password)
 }

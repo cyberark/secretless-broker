@@ -11,7 +11,7 @@ type ConnectionDetails struct {
 	Host      string
 	Port      uint
 	Username  string
-	Password  string
+	Password  []byte
 	Database  string
 	SSLParams map[string]string
 }
@@ -68,7 +68,7 @@ func NewConnectionDetails(credentials map[string][]byte) *ConnectionDetails {
 	}
 
 	if len(credentials["password"]) > 0 {
-		connDetails.Password = string(credentials["password"])
+		connDetails.Password = credentials["password"]
 	}
 
 	if len(credentials["database"]) > 0 {
@@ -122,7 +122,7 @@ func (cd *ConnectionDetails) URL() string {
 
 	u := &url.URL{
 		Scheme:   "sqlserver",
-		User:     url.UserPassword(cd.Username, cd.Password),
+		User:     url.UserPassword(cd.Username, string(cd.Password)),
 		Host:     cd.address(),
 		RawQuery: query.Encode(),
 	}

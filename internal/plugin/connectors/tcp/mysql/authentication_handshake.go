@@ -378,16 +378,17 @@ func (h *AuthenticationHandshake) handleBackendAuthResponse() {
 			// to fetch public key and sign password with it, since
 			// the password is already encrypted in the TLS session.
 			if h.clientRequestedSSL() {
-				data, err := protocol.PackAuthSwitchResponse(
-					h.backendConn.sequenceID,
-					append([]byte(h.connectionDetails.Password), 0),
-				)
+				password := h.connectionDetails.Password
+				passwordNUL := append(password[:len(password):len(password)], 0)
+				data, err := protocol.PackAuthSwitchResponse(h.backendConn.sequenceID, passwordNUL)
+				protocol.Zeroize(passwordNUL)
 				if err != nil {
 					h.err = err
 					return
 				}
 
 				h.writeBackendPacket(data)
+				protocol.Zeroize(data)
 				if h.err != nil {
 					return
 				}
@@ -447,7 +448,7 @@ func (h *AuthenticationHandshake) handleBackendAuthResponse() {
 		if authSwitchRequest.PluginName == "mysql_native_password" {
 			salt = salt[:20]
 		}
-		authResponse, err := protocol.CreateAuthResponse(authSwitchRequest.PluginName, []byte(h.connectionDetails.Password), salt)
+		authResponse, err := protocol.CreateAuthResponse(authSwitchRequest.PluginName, h.connectionDetails.Password, salt)
 		if err != nil {
 			return
 		}

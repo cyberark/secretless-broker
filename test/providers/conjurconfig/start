@@ -1,0 +1,6 @@
+#!/bin/bash -ex
+
+./stop
+
+# Nothing else to start: the tests run the broker in-process and need no Conjur
+# server. ./stop removes leftovers of a previous run.

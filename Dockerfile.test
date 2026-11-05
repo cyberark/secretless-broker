@@ -15,7 +15,9 @@ RUN update-ca-certificates
 
 WORKDIR /secretless
 
-RUN apk add -u --no-cache curl \
+RUN apk add -u --no-cache bash \
+                          grep \
+                          curl \
                           build-base \
                           git \
                           mercurial \

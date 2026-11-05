@@ -1,3 +1,8 @@
+// This pre-alpha C shared library experiment does not build (see README.md),
+// so it is kept out of `go build/vet/test ./...`.
+
+//go:build ignore
+
 package main
 
 /*

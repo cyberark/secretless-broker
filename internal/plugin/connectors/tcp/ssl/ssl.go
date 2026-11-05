@@ -11,7 +11,7 @@ type options map[string]string
 
 // DbSSLMode holds information about the DB's SSL options.
 type DbSSLMode struct {
-	tls.Config
+	*tls.Config
 	UseTLS       bool
 	VerifyCaOnly bool
 	Options      options
@@ -29,7 +29,7 @@ func NewDbSSLMode(o options, requireCanVerifyCA bool) (DbSSLMode, error) {
 	// server certificate is validated against the CA. Relying on this
 	// behavior is discouraged, and applications that need certificate
 	// validation should always use verify-ca or verify-full.
-	sslMode := DbSSLMode{Options: o, UseTLS: true}
+	sslMode := DbSSLMode{Config: &tls.Config{}, Options: o, UseTLS: true}
 
 	switch mode := o["sslmode"]; mode {
 	case "disable":
@@ -81,7 +81,7 @@ func NewDbSSLMode(o options, requireCanVerifyCA bool) (DbSSLMode, error) {
 
 // HandleSSLUpgrade upgrades a net.Conn using DbSSLMode
 func HandleSSLUpgrade(connection net.Conn, tlsConf DbSSLMode) (net.Conn, error) {
-	err := sslClientCertificates(&tlsConf.Config, tlsConf.Options)
+	err := sslClientCertificates(tlsConf.Config, tlsConf.Options)
 	if err != nil {
 		return nil, err
 	}
@@ -104,9 +104,9 @@ func HandleSSLUpgrade(connection net.Conn, tlsConf DbSSLMode) (net.Conn, error) 
 	// also initiates renegotiations and cannot be reconfigured.
 	tlsConf.Renegotiation = tls.RenegotiateFreelyAsClient
 
-	client := tls.Client(connection, &tlsConf.Config)
+	client := tls.Client(connection, tlsConf.Config)
 	if tlsConf.VerifyCaOnly {
-		err := sslVerifyCertificateAuthority(client, &tlsConf.Config)
+		err := sslVerifyCertificateAuthority(client, tlsConf.Config)
 		if err != nil {
 			return nil, err
 		}

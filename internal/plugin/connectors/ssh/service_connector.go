@@ -106,8 +106,13 @@ func (h *ServiceConnector) Connect(
 	for newChannel := range h.channels {
 		serverChannel, serverRequests, err := server.OpenChannel(newChannel.ChannelType(), newChannel.ExtraData())
 		if err != nil {
-			sshError := err.(*ssh.OpenChannelError)
-			if err := newChannel.Reject(sshError.Reason, sshError.Message); err != nil {
+			// OpenChannel can also fail with a non-OpenChannelError (e.g. a
+			// closed connection), so don't assume the type.
+			reason, message := ssh.ConnectionFailed, err.Error()
+			if openErr, ok := err.(*ssh.OpenChannelError); ok {
+				reason, message = openErr.Reason, openErr.Message
+			}
+			if err := newChannel.Reject(reason, message); err != nil {
 				h.logger.Errorf("Failed to send new channel rejection : %s", err)
 			}
 			return err
@@ -122,7 +127,7 @@ func (h *ServiceConnector) Connect(
 
 		go func() {
 			for clientRequest := range clientRequests {
-				h.logger.Debugf("Client request : %s", clientRequest.Type)
+				h.logger.Debugf("Client request : %q", clientRequest.Type)
 				ok, err := serverChannel.SendRequest(clientRequest.Type, clientRequest.WantReply, clientRequest.Payload)
 				if err != nil {
 					h.logger.Warnf("Failed to send client request to server channel : %s", err)
@@ -135,7 +140,7 @@ func (h *ServiceConnector) Connect(
 
 		go func() {
 			for serverRequest := range serverRequests {
-				h.logger.Debugf("Server request : %s", serverRequest.Type)
+				h.logger.Debugf("Server request : %q", serverRequest.Type)
 				ok, err := clientChannel.SendRequest(serverRequest.Type, serverRequest.WantReply, serverRequest.Payload)
 				if err != nil {
 					h.logger.Debugf("WARN: Failed to send server request to client channel : %s", err)

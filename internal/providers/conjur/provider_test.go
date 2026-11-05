@@ -465,6 +465,11 @@ func assertCredentialFetchError(
 	assert.Equal(t, code, fetchErr.Code)
 	assert.Equal(t, "conjur", fetchErr.Provider)
 	assert.Contains(t, fetchErr.Message, messageSubstring)
+	// The message reaches proxy clients, so it must not name the variable,
+	// the login or the appliance.
+	for _, identifier := range []string{testApplianceURL, "127.0.0.1", "dev:variable", "variable:", "'admin'"} {
+		assert.NotContains(t, fetchErr.Message, identifier)
+	}
 }
 
 // assertOpaque asserts that err exposes neither an SDK nor a network error,
@@ -517,7 +522,7 @@ func TestGetValues_RetrieveErrors(t *testing.T) {
 			description:      "CT-08 network error",
 			err:              connectionRefusedError(testApplianceURL + "/secrets/dev/variable/db%2Fpassword"),
 			expectedCode:     providererrors.ErrRetrieveFailed,
-			messageSubstring: "could not connect to Conjur at '" + testApplianceURL + "'",
+			messageSubstring: "could not connect to Conjur while",
 		},
 		{
 			description:      "401 unauthorized",
@@ -541,7 +546,7 @@ func TestGetValues_RetrieveErrors(t *testing.T) {
 			description:      "404 without a Conjur error body",
 			err:              &response.ConjurError{Code: http.StatusNotFound, Message: "404 Not Found"},
 			expectedCode:     providererrors.ErrRetrieveFailed,
-			messageSubstring: "unexpected response while retrieving variable",
+			messageSubstring: "unexpected response while retrieving the variable",
 		},
 		{
 			description:      "400 bad request",
@@ -587,7 +592,7 @@ func TestGetValues_RetrieveErrors(t *testing.T) {
 			fetchErr := values["db/password"].Error
 			assert.Nil(t, values["db/password"].Value)
 			assertCredentialFetchError(t, fetchErr, tc.expectedCode, tc.messageSubstring)
-			assert.Contains(t, fetchErr.Error(), "dev:variable:db/password")
+			assert.NotContains(t, fetchErr.Error(), "dev:variable:db/password")
 			assert.NotContains(t, fetchErr.Error(), tc.err.Error())
 			assert.Empty(t, fetchErr.(*providererrors.CredentialFetchError).ServiceName,
 				"ServiceName is injected later by the proxy service")
@@ -613,17 +618,16 @@ func TestNewRetrieveError_HintMatchesMode(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(string(tc.mode), func(t *testing.T) {
-			unauthorized := newRetrieveError("dev:variable:db/password", testApplianceURL, tc.mode,
+			unauthorized := newRetrieveError(tc.mode,
 				&response.ConjurError{Code: http.StatusUnauthorized})
 			assertCredentialFetchError(t, unauthorized, providererrors.ErrAuthFailed, tc.unauthorizedHint)
 			if tc.mode != authnModeAPIKey {
 				assert.NotContains(t, unauthorized.Error(), "CONJUR_AUTHN_API_KEY")
 			}
 
-			unclassified := newRetrieveError("dev:variable:db/password", testApplianceURL, tc.mode,
+			unclassified := newRetrieveError(tc.mode,
 				errors.New("token parse failure"))
 			assertCredentialFetchError(t, unclassified, providererrors.ErrRetrieveFailed, tc.unclassifiedHint)
-			assert.Contains(t, unclassified.Error(), "'dev:variable:db/password'")
 		})
 	}
 }
@@ -643,7 +647,7 @@ func TestGetValues_NotFoundMessageIsActionable(t *testing.T) {
 
 	require.NoError(t, err)
 	fetchErr := values["db-password"].Error
-	assertCredentialFetchError(t, fetchErr, providererrors.ErrCredentialMissing, "'myaccount:variable:db-password'")
+	assertCredentialFetchError(t, fetchErr, providererrors.ErrCredentialMissing, "the Conjur variable was not found")
 	assertOpaque(t, fetchErr)
 	message := fetchErr.(*providererrors.CredentialFetchError).Message
 	assert.Contains(t, message, "secretless.yml")
@@ -758,13 +762,13 @@ func TestGetValues_AccessToken(t *testing.T) {
 			description:      "401 from Conjur",
 			err:              &response.ConjurError{Code: http.StatusUnauthorized, Message: "Unauthorized"},
 			expectedCode:     providererrors.ErrAuthFailed,
-			messageSubstring: "Conjur rejected the API key for login 'admin'",
+			messageSubstring: "Conjur rejected the API key of the configured login",
 		},
 		{
 			description:      "404 from Conjur",
 			err:              &response.ConjurError{Code: http.StatusNotFound, Message: "404 Not Found"},
 			expectedCode:     providererrors.ErrRetrieveFailed,
-			messageSubstring: "unexpected response while requesting an access token for login 'admin'",
+			messageSubstring: "unexpected response while requesting an access token",
 		},
 		{
 			description:      "429 from Conjur",
@@ -782,19 +786,19 @@ func TestGetValues_AccessToken(t *testing.T) {
 			description:      "network error",
 			err:              connectionRefusedError(testApplianceURL + "/authn/dev/admin/authenticate"),
 			expectedCode:     providererrors.ErrRetrieveFailed,
-			messageSubstring: "could not connect to Conjur at '" + testApplianceURL + "'",
+			messageSubstring: "could not connect to Conjur while",
 		},
 		{
 			description:      "TLS certificate verification error",
 			err:              certificateVerificationError(testApplianceURL + "/authn/dev/admin/authenticate"),
 			expectedCode:     providererrors.ErrRetrieveFailed,
-			messageSubstring: "could not verify the TLS certificate of Conjur at '" + testApplianceURL + "'",
+			messageSubstring: "could not verify the TLS certificate of Conjur while",
 		},
 		{
 			description:      "non-HTTP error",
 			err:              errors.New("token parse failure"),
 			expectedCode:     providererrors.ErrRetrieveFailed,
-			messageSubstring: "unexpected response while requesting an access token for login 'admin'",
+			messageSubstring: "unexpected response while requesting an access token",
 		},
 	} {
 		t.Run(tc.description, func(t *testing.T) {
@@ -859,7 +863,7 @@ func TestGetValues_RealClient(t *testing.T) {
 			apiKey:           "api-key",
 			id:               "missing",
 			expectedCode:     providererrors.ErrCredentialMissing,
-			messageSubstring: "'dev:variable:missing' was not found",
+			messageSubstring: "the Conjur variable was not found",
 		},
 		{
 			description:      "404 without a Conjur error body",
@@ -867,7 +871,7 @@ func TestGetValues_RealClient(t *testing.T) {
 			apiKey:           "api-key",
 			id:               "unrouted",
 			expectedCode:     providererrors.ErrRetrieveFailed,
-			messageSubstring: "unexpected response while retrieving variable 'dev:variable:unrouted'",
+			messageSubstring: "unexpected response while retrieving the variable",
 		},
 		{
 			description:      "403 for a variable",
@@ -875,7 +879,7 @@ func TestGetValues_RealClient(t *testing.T) {
 			apiKey:           "api-key",
 			id:               "denied",
 			expectedCode:     providererrors.ErrRetrieveFailed,
-			messageSubstring: "denied access to variable 'dev:variable:denied'",
+			messageSubstring: "denied access to the variable",
 		},
 		{
 			description:      "401 on login for a variable",
@@ -891,7 +895,7 @@ func TestGetValues_RealClient(t *testing.T) {
 			apiKey:           "bad-key-bad-key",
 			id:               "accessToken",
 			expectedCode:     providererrors.ErrAuthFailed,
-			messageSubstring: "Conjur rejected the API key for login 'admin'",
+			messageSubstring: "Conjur rejected the API key of the configured login",
 		},
 		{
 			description:      "unreachable Conjur",
@@ -899,7 +903,7 @@ func TestGetValues_RealClient(t *testing.T) {
 			apiKey:           "api-key",
 			id:               "db-password",
 			expectedCode:     providererrors.ErrRetrieveFailed,
-			messageSubstring: "could not connect to Conjur at '" + closedServer.URL + "'",
+			messageSubstring: "could not connect to Conjur while",
 		},
 	}
 
@@ -950,7 +954,7 @@ func TestGetValues_RealClient(t *testing.T) {
 
 		require.NoError(t, err)
 		assertCredentialFetchError(t, values["db-password"].Error, providererrors.ErrRetrieveFailed,
-			"could not verify the TLS certificate of Conjur at '"+tlsServer.URL+"'")
+			"could not verify the TLS certificate of Conjur while")
 		assertOpaque(t, values["db-password"].Error)
 	})
 
@@ -973,7 +977,7 @@ func TestGetValues_RealClient(t *testing.T) {
 
 		require.NoError(t, err)
 		assertCredentialFetchError(t, values["db-password"].Error, providererrors.ErrRetrieveFailed,
-			"could not connect to Conjur at '"+slowServer.URL+"'")
+			"could not connect to Conjur while")
 		assertOpaque(t, values["db-password"].Error)
 	})
 

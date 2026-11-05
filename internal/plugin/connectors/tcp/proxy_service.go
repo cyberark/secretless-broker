@@ -196,7 +196,7 @@ func (proxy *proxyService) Start() error {
 					)
 				}
 
-				logger.Errorf("Failed on handle connection: %s", err)
+				logger.Errorf("Failed on handle connection: %q", err)
 			}()
 		}
 	}()

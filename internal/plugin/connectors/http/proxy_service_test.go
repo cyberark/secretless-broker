@@ -1,6 +1,7 @@
 package http
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -20,6 +22,7 @@ import (
 	"github.com/cyberark/secretless-broker/internal/log"
 	providererrors "github.com/cyberark/secretless-broker/internal/providers/errors"
 	configv2 "github.com/cyberark/secretless-broker/pkg/secretless/config/v2"
+	apilog "github.com/cyberark/secretless-broker/pkg/secretless/log"
 	"github.com/cyberark/secretless-broker/pkg/secretless/plugin/connector"
 	httpconnector "github.com/cyberark/secretless-broker/pkg/secretless/plugin/connector/http"
 )
@@ -322,10 +325,58 @@ func startCredentialFailureProxy(
 	retrieve func() (map[string][]byte, error),
 ) *credentialFailureProxy {
 	t.Helper()
+	return startProxyWith(t, retrieve, nil, log.New(false))
+}
+
+// syncBuffer is a goroutine-safe buffer for capturing server-side logs.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// newLogCapture returns a logger with debug disabled and the buffer it writes to,
+// so tests show that the entries are visible without DEBUG.
+func newLogCapture() (apilog.Logger, *syncBuffer) {
+	buf := &syncBuffer{}
+	return log.NewWithOptions(buf, "test", false), buf
+}
+
+// failingConnector always fails to authenticate the request.
+type failingConnector struct{ err error }
+
+func (c *failingConnector) Connect(_ *gohttp.Request, _ connector.CredentialValuesByID) error {
+	return c.err
+}
+
+// startProxyWith starts a proxy whose single subservice uses retrieve for
+// credentials. If conn is nil a recordingConnector is used.
+func startProxyWith(
+	t *testing.T,
+	retrieve func() (map[string][]byte, error),
+	conn httpconnector.Connector,
+	logger apilog.Logger,
+) *credentialFailureProxy {
+	t.Helper()
 
 	p := &credentialFailureProxy{
 		upstreamHit: &atomic.Bool{},
 		connector:   &recordingConnector{},
+	}
+
+	if conn == nil {
+		conn = p.connector
 	}
 
 	upstream := httptest.NewServer(gohttp.HandlerFunc(func(w gohttp.ResponseWriter, _ *gohttp.Request) {
@@ -341,13 +392,13 @@ func startCredentialFailureProxy(
 		[]Subservice{
 			{
 				ConnectorID:              "fake",
-				Connector:                p.connector,
+				Connector:                conn,
 				RetrieveCredentials:      retrieve,
 				AuthenticateURLsMatching: []*regexp.Regexp{regexp.MustCompile(".*")},
 			},
 		},
 		listener,
-		log.New(false),
+		logger,
 	)
 	require.NoError(t, err)
 	require.NoError(t, svc.Start())
@@ -416,7 +467,8 @@ func TestCredentialFetchStatus(t *testing.T) {
 // TestCredentialFetchError_HTTPResponse is the connector-level part of CT-17
 // (end to end in proxyservice): a CredentialFetchError from credential
 // retrieval reaches the client as a non-200 JSON response carrying provider,
-// serviceName, code and message, and the request is never forwarded.
+// serviceName, code and the remediation message (CNJR-15653), and the request
+// is never forwarded.
 func TestCredentialFetchError_HTTPResponse(t *testing.T) {
 	cases := []struct {
 		code       providererrors.CredentialFetchCode
@@ -431,9 +483,9 @@ func TestCredentialFetchError_HTTPResponse(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(string(tc.code), func(t *testing.T) {
 			cfe := newTestCredentialFetchError(tc.code)
-			p := startCredentialFailureProxy(t, func() (map[string][]byte, error) {
+			p := startProxyWith(t, func() (map[string][]byte, error) {
 				return nil, cfe
-			})
+			}, nil, log.New(false))
 
 			resp, body := p.get(t)
 
@@ -555,21 +607,67 @@ func TestCredentialFetchError_RepeatedRequests_NoReset(t *testing.T) {
 	}
 }
 
-// TestNonCredentialFetchError_Unchanged guards backward compatibility for
-// providers that do not return CredentialFetchError.
-func TestNonCredentialFetchError_Unchanged(t *testing.T) {
+// TestNonCredentialFetchError_Sanitized verifies that errors from providers
+// that do not return CredentialFetchError are replaced by a generic message
+// and logged server-side at ERROR.
+func TestNonCredentialFetchError_Sanitized(t *testing.T) {
 	err := errors.New("ERROR: Resolving credentials from provider 'env' failed: env cannot find environment variable 'TOKEN'")
-	p := startCredentialFailureProxy(t, func() (map[string][]byte, error) {
+	logger, logs := newLogCapture()
+	p := startProxyWith(t, func() (map[string][]byte, error) {
 		return nil, err
-	})
+	}, nil, logger)
 
 	resp, body := p.get(t)
 
 	assert.Equal(t, 500, resp.StatusCode)
 	assert.Equal(t, "text/plain; charset=utf-8", resp.Header.Get("Content-Type"))
-	assert.Equal(t, err.Error()+"\n", string(body))
+	assert.Equal(t, "credential fetch failed\n", string(body))
+	assert.Contains(t, logs.String(), err.Error())
 	assert.False(t, p.connector.called.Load())
 	assert.False(t, p.upstreamHit.Load())
+}
+
+// TestConnectorConnectError_Sanitized verifies that an error from the
+// Connector is not exposed to the client.
+func TestConnectorConnectError_Sanitized(t *testing.T) {
+	err := errors.New("vault token s.abc123SECRET rejected by https://vault.internal:8200")
+	logger, logs := newLogCapture()
+	p := startProxyWith(t, func() (map[string][]byte, error) {
+		return map[string][]byte{"k": []byte("v")}, nil
+	}, &failingConnector{err: err}, logger)
+
+	resp, body := p.get(t)
+
+	assert.Equal(t, 500, resp.StatusCode)
+	assert.Equal(t, "text/plain; charset=utf-8", resp.Header.Get("Content-Type"))
+	assert.Equal(t, "failed to prepare upstream request\n", string(body))
+	assert.NotContains(t, string(body), "abc123SECRET")
+	assert.Contains(t, logs.String(), err.Error())
+	assert.False(t, p.upstreamHit.Load())
+}
+
+// TestRoundTripError_Sanitized verifies that an upstream transport error
+// (which embeds the upstream address) is not exposed to the client.
+func TestRoundTripError_Sanitized(t *testing.T) {
+	logger, logs := newLogCapture()
+	p := startProxyWith(t, func() (map[string][]byte, error) {
+		return map[string][]byte{"k": []byte("v")}, nil
+	}, nil, logger)
+
+	// Point the request at a port nothing listens on.
+	closed, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := closed.Addr().String()
+	require.NoError(t, closed.Close())
+	p.targetURL = "http://" + addr + "/resource"
+
+	resp, body := p.get(t)
+
+	assert.Equal(t, 503, resp.StatusCode)
+	assert.Equal(t, "text/plain; charset=utf-8", resp.Header.Get("Content-Type"))
+	assert.Equal(t, "upstream connection failed\n", string(body))
+	assert.NotContains(t, string(body), addr)
+	assert.Contains(t, logs.String(), addr)
 }
 
 // =============================================================================

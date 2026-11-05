@@ -22,11 +22,15 @@ func newCredentialFetchError(code providererrors.CredentialFetchCode, format str
 	}
 }
 
-// newRetrieveError maps a failed retrieval of variableID to a
+// The messages of the errors below reach the clients of the proxy services,
+// so they never include the variable ID, the Conjur login or the appliance
+// URL. The caller logs those server-side instead.
+
+// newRetrieveError maps a failed retrieval of a variable to a
 // *CredentialFetchError. err is only classified, never wrapped or quoted, so
 // no SDK types or strings cross the provider boundary; the caller logs it.
-func newRetrieveError(variableID, applianceURL string, mode authnMode, err error) error {
-	purpose := fmt.Sprintf("while retrieving variable '%s'", variableID)
+func newRetrieveError(mode authnMode, err error) error {
+	purpose := "while retrieving the variable"
 	var conjurErr *response.ConjurError
 	var certErr *tls.CertificateVerificationError
 	var urlErr *url.Error
@@ -36,45 +40,41 @@ func newRetrieveError(variableID, applianceURL string, mode authnMode, err error
 		case conjurErr.Code == http.StatusUnauthorized:
 			return newCredentialFetchError(
 				providererrors.ErrAuthFailed,
-				"Conjur rejected the credentials of the Secretless identity while retrieving variable '%s'; %s",
-				variableID, rejectedCredentialsHint(mode),
+				"Conjur rejected the credentials of the Secretless identity while retrieving the variable; %s",
+				rejectedCredentialsHint(mode),
 			)
 		case conjurErr.Code == http.StatusForbidden:
 			return newCredentialFetchError(
 				providererrors.ErrRetrieveFailed,
-				"Conjur denied access to variable '%s'; grant the Conjur identity used by "+
+				"Conjur denied access to the variable; grant the Conjur identity used by "+
 					"Secretless the execute privilege on it in Conjur policy",
-				variableID,
 			)
 		case isVariableNotFound(conjurErr):
 			return newCredentialFetchError(
 				providererrors.ErrCredentialMissing,
-				"Conjur variable '%s' was not found or has no value; check the credential's "+
+				"the Conjur variable was not found or has no value; check the credential's "+
 					"'get' value in secretless.yml and that the variable has a value in Conjur",
-				variableID,
 			)
 		case isServerUnavailable(conjurErr.Code):
 			return newCredentialFetchError(
 				providererrors.ErrRetrieveFailed,
-				"Conjur failed to return variable '%s'; check that the Conjur server is healthy, "+
+				"Conjur failed to return the variable; check that the Conjur server is healthy, "+
 					"then retry the request",
-				variableID,
 			)
 		default:
 			return newUnexpectedResponseError(purpose)
 		}
 	case errors.As(err, &certErr):
-		return newCertificateError(applianceURL, purpose)
+		return newCertificateError(purpose)
 	case errors.As(err, &urlErr):
-		return newUnreachableError(applianceURL, purpose)
+		return newUnreachableError(purpose)
 	case mode == authnModeTokenFile:
 		// Outside an HTTP or network failure, the client fails to read or
 		// parse the access token, which in this mode comes from the file.
 		return newCredentialFetchError(
 			providererrors.ErrRetrieveFailed,
-			"the Conjur access token for retrieving variable '%s' could not be read; "+
+			"the Conjur access token for retrieving the variable could not be read; "+
 				"check that CONJUR_AUTHN_TOKEN_FILE names a file holding a current Conjur access token",
-			variableID,
 		)
 	default:
 		return newUnexpectedResponseError(purpose)
@@ -110,10 +110,10 @@ func rejectedCredentialsHint(mode authnMode) string {
 	}
 }
 
-// newAuthenticateError maps a failed API key login of login to a
-// *CredentialFetchError. Like newRetrieveError, it never includes err.
-func newAuthenticateError(login, applianceURL string, err error) error {
-	purpose := fmt.Sprintf("while requesting an access token for login '%s'", login)
+// newAuthenticateError maps a failed API key login to a *CredentialFetchError.
+// Like newRetrieveError, it never includes err.
+func newAuthenticateError(err error) error {
+	purpose := "while requesting an access token"
 	var conjurErr *response.ConjurError
 	var certErr *tls.CertificateVerificationError
 	var urlErr *url.Error
@@ -123,23 +123,21 @@ func newAuthenticateError(login, applianceURL string, err error) error {
 		case conjurErr.Code == http.StatusUnauthorized:
 			return newCredentialFetchError(
 				providererrors.ErrAuthFailed,
-				"Conjur rejected the API key for login '%s'; check CONJUR_AUTHN_LOGIN and CONJUR_AUTHN_API_KEY",
-				login,
+				"Conjur rejected the API key of the configured login; check CONJUR_AUTHN_LOGIN and CONJUR_AUTHN_API_KEY",
 			)
 		case isServerUnavailable(conjurErr.Code):
 			return newCredentialFetchError(
 				providererrors.ErrRetrieveFailed,
-				"Conjur failed to issue an access token for login '%s'; check that the Conjur "+
+				"Conjur failed to issue an access token; check that the Conjur "+
 					"server is healthy, then retry the request",
-				login,
 			)
 		default:
 			return newUnexpectedResponseError(purpose)
 		}
 	case errors.As(err, &certErr):
-		return newCertificateError(applianceURL, purpose)
+		return newCertificateError(purpose)
 	case errors.As(err, &urlErr):
-		return newUnreachableError(applianceURL, purpose)
+		return newUnreachableError(purpose)
 	default:
 		// Conjur did not reject the API key, so this is not ErrAuthFailed.
 		return newUnexpectedResponseError(purpose)
@@ -161,23 +159,23 @@ func newUnexpectedResponseError(purpose string) error {
 // newUnreachableError is returned when a request fails before Conjur responds,
 // e.g. on a connection, TLS handshake or timeout error. purpose says what the
 // request was for.
-func newUnreachableError(applianceURL, purpose string) error {
+func newUnreachableError(purpose string) error {
 	return newCredentialFetchError(
 		providererrors.ErrRetrieveFailed,
-		"could not connect to Conjur at '%s' %s; check CONJUR_APPLIANCE_URL (or appliance_url "+
+		"could not connect to Conjur %s; check CONJUR_APPLIANCE_URL (or appliance_url "+
 			"in .conjurrc) and network or VPN connectivity",
-		applianceURL, purpose,
+		purpose,
 	)
 }
 
 // newCertificateError is returned when the TLS certificate of the Conjur
 // server cannot be verified against the configured SSL certificate.
-func newCertificateError(applianceURL, purpose string) error {
+func newCertificateError(purpose string) error {
 	return newCredentialFetchError(
 		providererrors.ErrRetrieveFailed,
-		"could not verify the TLS certificate of Conjur at '%s' %s; check that CONJUR_SSL_CERTIFICATE "+
+		"could not verify the TLS certificate of Conjur %s; check that CONJUR_SSL_CERTIFICATE "+
 			"or CONJUR_CERT_FILE (or cert_file in .conjurrc) holds the certificate of that Conjur server",
-		applianceURL, purpose,
+		purpose,
 	)
 }
 

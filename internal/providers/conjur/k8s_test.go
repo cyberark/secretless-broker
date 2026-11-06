@@ -139,7 +139,7 @@ func newK8sTestProvider(
 	log.SetOutput(logs)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 
-	provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, factory, (&mockStorageModeSetter{}).set)
+	provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, factory)
 	require.NoError(t, err)
 	require.Equal(t, authnModeK8s, provider.mode)
 

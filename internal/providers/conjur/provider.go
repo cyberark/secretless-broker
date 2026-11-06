@@ -55,10 +55,6 @@ type ConjurClient interface {
 // K8s in-process mode.
 type ClientFactory func(conjurapi.Config, ...conjurapi.Telemetry) (ConjurClient, error)
 
-// StorageModeSetter sets the conjurapi package-level default credential
-// storage mode.
-type StorageModeSetter func(conjurapi.CredentialStorageMode)
-
 // authenticatorFactory constructs the Conjur Kubernetes authenticator used in
 // the K8s in-process mode.
 type authenticatorFactory func(authnConfig.Configuration) (authenticator.Authenticator, error)
@@ -111,10 +107,9 @@ type Provider struct {
 	// Authn URL for K8s-authenticator based auth
 	AuthnURL string
 
-	mode              authnMode
-	tokenFile         string
-	clientFactory     ClientFactory
-	storageModeSetter StorageModeSetter
+	mode          authnMode
+	tokenFile     string
+	clientFactory ClientFactory
 	// configLoader is nil for the default, conjurapi.LoadConfig.
 	configLoader ConfigLoader
 
@@ -187,7 +182,7 @@ func (p *Provider) newClient(config conjurapi.Config, telemetry ...conjurapi.Tel
 // and the client constructed on the first GetValue call, so no network calls and
 // no credential storage reads are made here.
 func ProviderFactory(options plugin_v1.ProviderOptions) (plugin_v1.Provider, error) {
-	provider, err := newProvider(options, nil, conjurapi.WithDefaultCredentialStorageMode)
+	provider, err := newProvider(options, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -199,7 +194,6 @@ func ProviderFactory(options plugin_v1.ProviderOptions) (plugin_v1.Provider, err
 func newProvider(
 	options plugin_v1.ProviderOptions,
 	clientFactory ClientFactory,
-	storageModeSetter StorageModeSetter,
 ) (*Provider, error) {
 	var err error
 
@@ -209,18 +203,17 @@ func newProvider(
 	}
 
 	provider := &Provider{
-		Name:              options.Name,
-		Username:          os.Getenv("CONJUR_AUTHN_LOGIN"),
-		APIKey:            os.Getenv("CONJUR_AUTHN_API_KEY"),
-		AuthnURL:          os.Getenv("CONJUR_AUTHN_URL"),
-		Version:           version,
-		tokenFile:         os.Getenv("CONJUR_AUTHN_TOKEN_FILE"),
-		clientFactory:     clientFactory,
-		storageModeSetter: storageModeSetter,
-		k8sTokenFile:      authenticatorTokenFile,
-		newAuthenticator:  newDefaultAuthenticator,
-		refresh:           refreshOptions{newBackOff: newDefaultBackOff},
-		closeTimeout:      defaultCloseTimeout,
+		Name:             options.Name,
+		Username:         os.Getenv("CONJUR_AUTHN_LOGIN"),
+		APIKey:           os.Getenv("CONJUR_AUTHN_API_KEY"),
+		AuthnURL:         os.Getenv("CONJUR_AUTHN_URL"),
+		Version:          version,
+		tokenFile:        os.Getenv("CONJUR_AUTHN_TOKEN_FILE"),
+		clientFactory:    clientFactory,
+		k8sTokenFile:     authenticatorTokenFile,
+		newAuthenticator: newDefaultAuthenticator,
+		refresh:          refreshOptions{newBackOff: newDefaultBackOff},
+		closeTimeout:     defaultCloseTimeout,
 	}
 	if provider.clientFactory == nil {
 		provider.clientFactory = provider.newClient
@@ -460,21 +453,19 @@ func (p *Provider) newConjurClient() (ConjurClient, error) {
 // loadConfig loads the Conjur configuration with read-only credential storage,
 // so that the provider can read credentials stored by `conjur login` but never
 // stores credentials or tokens. The SDK may still try to refresh an expired
-// stored session; the result is not stored. The storage mode is set before the
-// configuration is loaded because LoadConfig resolves it. Credential storage is
+// stored session; the result is not stored. Credential storage is
 // disabled unless a stored session is read, i.e. in the environment mode with no
 // token, certificate or JWT authentication set, because the SDK creates an
 // empty ~/.netrc whenever it opens file storage, read-only or not.
 func (p *Provider) loadConfig() error {
 	path := conjurrcPath()
-	config, err := p.setStorageModeAndLoadConfig()
+	config, err := p.loadConfigFromSources()
 	if err != nil {
 		log.Printf("ERROR: Conjur provider could not load configuration: %s", err)
 		return classifyLoadError(err, path)
 	}
-	// The setter above only sets the SDK's default, which the environment can
-	// override. The mode set here on the loaded configuration is the one the
-	// client uses, so ReadOnly holds whatever CONJUR_CREDENTIAL_STORAGE_MODE
+	// The mode set here on the loaded configuration is the one the client
+	// uses, so ReadOnly holds regardless of what CONJUR_CREDENTIAL_STORAGE_MODE
 	// says. Where there is no storage to read, CredentialStorage below turns it
 	// off altogether.
 	config.CredentialStorageMode = conjurapi.CredentialStorageModeReadOnly
@@ -524,16 +515,9 @@ func usesStoredSession(config conjurapi.Config) bool {
 	return config.CredentialStorage != conjurapi.CredentialStorageNone
 }
 
-// storageModeMu serializes setting the SDK's default credential storage mode
-// and loading the configuration that reads it. The setter writes package-level
-// variables that LoadConfig reads, without a lock of its own, so Providers,
-// whose initMu is per Provider, must not interleave them.
-var storageModeMu sync.Mutex
-
-func (p *Provider) setStorageModeAndLoadConfig() (conjurapi.Config, error) {
-	storageModeMu.Lock()
-	defer storageModeMu.Unlock()
-	p.storageModeSetter(conjurapi.CredentialStorageModeReadOnly)
+// loadConfigFromSources loads the configuration with configLoader, which is
+// conjurapi.LoadConfig unless a test replaces it.
+func (p *Provider) loadConfigFromSources() (conjurapi.Config, error) {
 	if p.configLoader != nil {
 		return p.configLoader()
 	}

@@ -710,7 +710,7 @@ func TestNewRetrieveError_HintMatchesMode(t *testing.T) {
 		unclassifiedHint string
 	}{
 		{mode: authnModeAPIKey, unauthorizedHint: "CONJUR_AUTHN_API_KEY", unclassifiedHint: "CONJUR_APPLIANCE_URL"},
-		{mode: authnModeTokenFile, unauthorizedHint: "CONJUR_AUTHN_TOKEN_FILE", unclassifiedHint: "CONJUR_AUTHN_TOKEN_FILE"},
+		{mode: authnModeTokenFile, unauthorizedHint: "CONJUR_AUTHN_TOKEN_FILE", unclassifiedHint: "CONJUR_APPLIANCE_URL"},
 		{mode: authnModeK8s, unauthorizedHint: "CONJUR_AUTHN_URL", unclassifiedHint: "CONJUR_APPLIANCE_URL"},
 		{mode: authnModeEnvironment, unauthorizedHint: "conjur login", unclassifiedHint: "CONJUR_APPLIANCE_URL"},
 	}
@@ -1102,29 +1102,24 @@ func TestGetValues_RealClient(t *testing.T) {
 // API key mode, an access token whose TTL elapses between requests is replaced
 // by logging in again, with no error reaching the caller.
 func TestGetValues_RealClient_ReauthenticatesAfterTokenExpiry(t *testing.T) {
-	// Each token was issued most of its lifetime ago, so the SDK refreshes it
-	// before the next request.
-	tokens := make([][]byte, 2)
-	for i := range tokens {
-		tokens[i] = accessTokenWithClaims(t, map[string]interface{}{
-			"sub": "admin",
-			"iat": time.Now().Add(-8 * time.Minute).Unix(),
-			"exp": time.Now().Add(time.Minute).Unix(),
-			"jti": i,
-		})
-	}
+	// Each token is issued when it is requested, with a lifetime short enough for
+	// the SDK to refresh it, at 85% of that, before the second request. A token
+	// that was already past that point when issued would be refreshed again by the
+	// request that follows the refresh.
+	const tokenLifetime = 2 * time.Second
 	var logins atomic.Int32
 	var mu sync.Mutex
 	usedTokens := map[string]bool{}
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/authn/dev/admin/authenticate":
-			login := int(logins.Add(1))
-			if login > len(tokens) {
-				w.WriteHeader(http.StatusInternalServerError)
-				return
-			}
-			w.Write(tokens[login-1])
+			now := time.Now()
+			w.Write(accessTokenWithClaims(t, map[string]interface{}{
+				"sub": "admin",
+				"iat": now.Unix(),
+				"exp": now.Add(tokenLifetime).Unix(),
+				"jti": int(logins.Add(1)),
+			}))
 		case "/secrets/dev/variable/db-password":
 			mu.Lock()
 			defer mu.Unlock()
@@ -1150,6 +1145,9 @@ func TestGetValues_RealClient_ReauthenticatesAfterTokenExpiry(t *testing.T) {
 	require.NoError(t, err)
 
 	testutils.CanProvide(provider, "db-password", "s3cr3t")(t)
+	assert.Equal(t, int32(1), logins.Load(), "a fresh token is not refreshed again by the retrieval")
+
+	time.Sleep(tokenLifetime)
 	testutils.CanProvide(provider, "db-password", "s3cr3t")(t)
 
 	assert.Equal(t, int32(2), logins.Load())
@@ -1774,9 +1772,10 @@ func newEnvironmentModeProvider(t *testing.T, client *mockConjurClient) (*Provid
 	return provider, factory
 }
 
-// The provider holds no credentials in the environment mode, makes no login or
-// refresh of its own, and reuses one client, so authentication is left to the
-// SDK.
+// The provider holds no credentials in the environment mode, makes no login of
+// its own, and reuses one client, so authentication is left to the SDK. It asks
+// the SDK to refresh the token before each request, so a refresh failure is told
+// from a retrieval failure; the SDK decides how to authenticate.
 func TestProvider_EnvironmentMode_LeavesAuthenticationToTheSDK(t *testing.T) {
 	client := &mockConjurClient{}
 	provider, factory := newEnvironmentModeProvider(t, client)
@@ -1800,21 +1799,20 @@ func TestProvider_EnvironmentMode_LeavesAuthenticationToTheSDK(t *testing.T) {
 	loginPairs, refreshCalls := client.loginPairs, client.refreshCalls
 	client.mu.Unlock()
 	assert.Empty(t, loginPairs, "the provider must not log in; the SDK does")
-	assert.Zero(t, refreshCalls, "the provider must not refresh the token; the SDK does")
+	assert.Equal(t, 2, refreshCalls, "the SDK refreshes the token once before each request")
 }
 
-// RetrieveSecret reports a failed refresh of an expired stored OIDC session as a
-// 400, which can't be told from a bad request by its status. The refresh is
-// attempted again after a 400, and when Conjur rejects that too, the 400 was
-// about the session.
+// Conjur rejects the refresh of an expired stored OIDC session with 401 or, because
+// the SDK then replays an empty authorization code, 400. The token is refreshed
+// before the variable is requested, so a rejection is about the session whatever
+// its status, and the variable is never requested.
 func TestProvider_EnvironmentMode_FailedTokenRefresh_RecoversAfterLogin(t *testing.T) {
-	refreshErr := &response.ConjurError{Code: http.StatusBadRequest, Message: "Bad Request"}
 	for _, rejection := range []*response.ConjurError{
-		refreshErr,
+		{Code: http.StatusBadRequest, Message: "Bad Request"},
 		{Code: http.StatusUnauthorized, Message: "Unauthorized"},
 	} {
 		t.Run(fmt.Sprintf("refresh answered %d", rejection.Code), func(t *testing.T) {
-			client := &mockConjurClient{retrieveErrs: []error{refreshErr}, refreshErrs: []error{rejection}}
+			client := &mockConjurClient{refreshErrs: []error{rejection}}
 			provider, factory := newEnvironmentModeProvider(t, client)
 
 			_, err := provider.GetValue("db/password")
@@ -1822,6 +1820,7 @@ func TestProvider_EnvironmentMode_FailedTokenRefresh_RecoversAfterLogin(t *testi
 			assertCredentialFetchError(t, err, providererrors.ErrAuthFailed, "run `conjur login`")
 			assert.NotContains(t, err.Error(), "Bad Request", "the SDK error must not cross the provider boundary")
 			assert.Equal(t, 1, client.refreshCalls)
+			assert.Empty(t, client.variableIDs, "the variable is not requested without an access token")
 
 			// The next request constructs a client again and succeeds.
 			value, err := provider.GetValue("db/password")
@@ -1833,35 +1832,43 @@ func TestProvider_EnvironmentMode_FailedTokenRefresh_RecoversAfterLogin(t *testi
 	}
 }
 
-// A 400 the refresh doesn't explain isn't about the session, so it is returned as
-// it is, and the client is kept: the refresh succeeds, so the request was bad, or
-// it fails for a reason that says nothing about the session (Conjur unreachable
-// or answering 5xx, a failure inside the SDK).
-func TestProvider_EnvironmentMode_BadRequest_NotMappedToSession(t *testing.T) {
+// A refresh that fails for a reason that says nothing about the session (Conjur
+// unreachable or answering 5xx, a failure inside the SDK) is reported as such and
+// the client is kept.
+func TestProvider_EnvironmentMode_FailedTokenRefresh_NotMappedToSession(t *testing.T) {
 	testCases := []struct {
-		description string
-		refreshErr  error
+		description      string
+		refreshErr       error
+		expectedCode     providererrors.CredentialFetchCode
+		messageSubstring string
 	}{
-		{"refresh succeeds", nil},
-		{"refresh cannot reach Conjur", &url.Error{Op: "Post", URL: testApplianceURL, Err: errors.New("connection refused")}},
-		{"refresh answered 503", &response.ConjurError{Code: http.StatusServiceUnavailable}},
-		{"refresh failed inside the SDK", errors.New("authenticator not initialized")},
+		{
+			"refresh cannot reach Conjur",
+			&url.Error{Op: "Post", URL: testApplianceURL, Err: errors.New("connection refused")},
+			providererrors.ErrRetrieveFailed, "could not connect to Conjur while authenticating",
+		},
+		{
+			"refresh answered 503",
+			&response.ConjurError{Code: http.StatusServiceUnavailable},
+			providererrors.ErrRetrieveFailed, "Conjur server is healthy",
+		},
+		{
+			"refresh failed inside the SDK",
+			errors.New("authenticator not initialized"),
+			providererrors.ErrRetrieveFailed, "unexpected response while authenticating",
+		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.description, func(t *testing.T) {
-			badRequest := &response.ConjurError{Code: http.StatusBadRequest, Message: "Bad Request"}
-			client := &mockConjurClient{retrieveErrs: []error{badRequest}}
-			if tc.refreshErr != nil {
-				client.refreshErrs = []error{tc.refreshErr}
-			}
+			client := &mockConjurClient{refreshErrs: []error{tc.refreshErr}}
 			provider, factory := newEnvironmentModeProvider(t, client)
 
 			_, err := provider.GetValue("db/password")
 
-			assertCredentialFetchError(t, err, providererrors.ErrRetrieveFailed, "unexpected response")
+			assertCredentialFetchError(t, err, tc.expectedCode, tc.messageSubstring)
 			assert.NotContains(t, err.Error(), "conjur login", "must not be reported as a session failure")
-			assert.Equal(t, 1, client.refreshCalls)
+			assert.Empty(t, client.variableIDs)
 
 			_, err = provider.GetValue("db/password")
 			require.NoError(t, err)
@@ -1870,9 +1877,77 @@ func TestProvider_EnvironmentMode_BadRequest_NotMappedToSession(t *testing.T) {
 	}
 }
 
-// A request that succeeds, or fails for a reason other than a 400, reads the
-// stored session once, in RetrieveSecret, rather than again to refresh it.
-func TestProvider_GetValue_RefreshesTokenOnlyAfterBadRequest(t *testing.T) {
+// A 400 from the variable request is about the request, not the session: the
+// token was refreshed first, so it is returned as it is, without refreshing the
+// token again to find out, and the client is kept.
+func TestProvider_EnvironmentMode_BadRequest_NotMappedToSession(t *testing.T) {
+	badRequest := &response.ConjurError{Code: http.StatusBadRequest, Message: "Bad Request"}
+	client := &mockConjurClient{retrieveErrs: []error{badRequest}}
+	provider, factory := newEnvironmentModeProvider(t, client)
+
+	_, err := provider.GetValue("db/password")
+
+	assertCredentialFetchError(t, err, providererrors.ErrRetrieveFailed, "unexpected response")
+	assert.NotContains(t, err.Error(), "conjur login", "must not be reported as a session failure")
+	assert.Equal(t, 1, client.refreshCalls, "the token is not refreshed again to diagnose the 400")
+
+	_, err = provider.GetValue("db/password")
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), factory.calls.Load(), "the client is kept")
+}
+
+// A refresh rejected outside the stored-session mode is a credential problem
+// with the hint of that mode; the client is kept, because it has no session to
+// replace.
+func TestProvider_GetValue_FailedTokenRefresh_HintMatchesMode(t *testing.T) {
+	testCases := []struct {
+		description string
+		env         map[string]string
+		hint        string
+	}{
+		{"P1", map[string]string{"CONJUR_AUTHN_LOGIN": "admin", "CONJUR_AUTHN_API_KEY": "api-key"}, "CONJUR_AUTHN_API_KEY"},
+		{"P2", map[string]string{"CONJUR_AUTHN_TOKEN_FILE": "/run/conjur/access-token"}, "CONJUR_AUTHN_TOKEN_FILE"},
+	}
+
+	for _, tc := range testCases {
+		for _, status := range []int{http.StatusUnauthorized, http.StatusBadRequest} {
+			t.Run(fmt.Sprintf("%s refresh answered %d", tc.description, status), func(t *testing.T) {
+				setTestEnv(t, testApplianceURL, tc.env)
+				client := &mockConjurClient{refreshErrs: []error{&response.ConjurError{Code: status}}}
+				factory := &mockClientFactory{client: client}
+				provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, factory.newClient)
+				require.NoError(t, err)
+
+				_, err = provider.GetValue("db/password")
+
+				assertCredentialFetchError(t, err, providererrors.ErrAuthFailed, tc.hint)
+				assert.Empty(t, client.variableIDs)
+				_, err = provider.GetValue("db/password")
+				require.NoError(t, err)
+				assert.Equal(t, int32(1), factory.calls.Load(), "the client is kept")
+			})
+		}
+	}
+}
+
+// The token-file mode reads the access token from the file, so a refresh that
+// fails outside HTTP and the network failed to read or parse it.
+func TestProvider_TokenFileMode_UnreadableToken(t *testing.T) {
+	setTestEnv(t, testApplianceURL, map[string]string{"CONJUR_AUTHN_TOKEN_FILE": "/run/conjur/access-token"})
+	client := &mockConjurClient{refreshErrs: []error{errors.New("open /run/conjur/access-token: no such file")}}
+	provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, (&mockClientFactory{client: client}).newClient)
+	require.NoError(t, err)
+
+	_, err = provider.GetValue("db/password")
+
+	assertCredentialFetchError(t, err, providererrors.ErrRetrieveFailed, "CONJUR_AUTHN_TOKEN_FILE")
+	assert.NotContains(t, err.Error(), "no such file")
+	assert.Empty(t, client.variableIDs)
+}
+
+// Each request refreshes the access token once, before requesting the variable,
+// and never again to diagnose a failure.
+func TestProvider_GetValue_RefreshesTokenOncePerRequest(t *testing.T) {
 	testCases := []struct {
 		description string
 		env         map[string]string
@@ -1899,7 +1974,7 @@ func TestProvider_GetValue_RefreshesTokenOnlyAfterBadRequest(t *testing.T) {
 
 			_, _ = provider.GetValue("db/password")
 
-			assert.Zero(t, client.refreshCalls)
+			assert.Equal(t, 1, client.refreshCalls)
 		})
 	}
 }

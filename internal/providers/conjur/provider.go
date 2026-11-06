@@ -341,44 +341,59 @@ func (p *Provider) GetValue(id string) ([]byte, error) {
 		return nil, err
 	}
 
+	variableID := normalizeVariableID(session.config.Account, id)
+	if err := p.authenticate(session); err != nil {
+		return nil, err
+	}
+	return p.fetch(session, variableID)
+}
+
+// normalizeVariableID expands id to the fully qualified account:kind:path form,
+// using the account and the variable kind for the parts it leaves out.
+func normalizeVariableID(account, id string) string {
 	tokens := strings.SplitN(id, ":", 3)
 	switch len(tokens) {
 	case 1:
-		tokens = []string{session.config.Account, "variable", tokens[0]}
+		tokens = []string{account, "variable", tokens[0]}
 	case 2:
-		tokens = []string{session.config.Account, tokens[0], tokens[1]}
+		tokens = []string{account, tokens[0], tokens[1]}
 	}
+	return strings.Join(tokens, ":")
+}
 
-	variableID := strings.Join(tokens, ":")
-	secret, err := p.retrieveSecret(session.client, variableID)
+// authenticate refreshes the access token of the session's client, if it needs
+// it, so that a failure to authenticate is told from a failure to retrieve the
+// variable by the call that failed, rather than guessed from the status of one
+// error. In the stored-session mode a rejection means the session expired or is
+// missing, which only `conjur login` fixes, so the client is discarded.
+func (p *Provider) authenticate(session conjurSession) error {
+	err := session.client.RefreshToken()
+	if err == nil {
+		return nil
+	}
+	if usesStoredSession(session.config) && isRefreshRejected(err) {
+		return p.rejectSession(session.client, err)
+	}
+	log.Printf("WARN: Conjur provider could not refresh its access token: %s", err)
+	return newRefreshError(p.mode, err)
+}
+
+// fetch retrieves the variable with the access token authenticate refreshed. A
+// 401 here means that token was rejected after it was issued, e.g. it was revoked.
+// It takes no lock: the SDK re-reads the token file whenever it has changed, and
+// the broker always writes that file atomically (see newDefaultAuthenticator), so
+// the read never sees a partial write. A request is never blocked by a refresh,
+// and a refresh never waits for a request.
+func (p *Provider) fetch(session conjurSession, variableID string) ([]byte, error) {
+	secret, err := session.client.RetrieveSecret(variableID)
 	if err == nil {
 		return secret, nil
 	}
-	if usesStoredSession(session.config) && (isSessionRejected(err) || p.refreshRejected(session.client, err)) {
+	if usesStoredSession(session.config) && isSessionRejected(err) {
 		return nil, p.rejectSession(session.client, err)
 	}
 	log.Printf("WARN: Conjur provider could not retrieve variable '%s': %s", variableID, err)
 	return nil, newRetrieveError(p.mode, err)
-}
-
-// retrieveSecret retrieves a secret with client. It takes no lock: the SDK
-// re-reads the token file whenever it has changed, and the broker always
-// writes that file atomically (see newDefaultAuthenticator), so the read never
-// sees a partial write. A request is never blocked by a refresh, and a refresh
-// never waits for a request.
-func (p *Provider) retrieveSecret(client ConjurClient, variableID string) ([]byte, error) {
-	return client.RetrieveSecret(variableID)
-}
-
-// refreshRejected reports whether err, from retrieving a secret, is a 400 caused
-// by Conjur rejecting the refresh of an expired stored session. RetrieveSecret
-// refreshes the access token first and reports a failed refresh like any other
-// error, and the 400 can't be told from a bad request by its status. Refreshing
-// again attributes it: it fails the same way for an expired session, and
-// succeeds, or fails otherwise, for a bad request. It is only done after a 400,
-// so a successful request reads the stored session once.
-func (p *Provider) refreshRejected(client ConjurClient, err error) bool {
-	return isBadRequest(err) && isRefreshRejected(client.RefreshToken())
 }
 
 // rejectSession handles a stored session that Conjur rejected after the client

@@ -99,7 +99,7 @@ func TestIT03_ConjurUnreachable(t *testing.T) {
 }
 
 // TestIT04_VariableNotFound tests that a variable that doesn't exist in Conjur
-// is reported as missing, pointing the operator at secretless.yml.
+// is reported as missing, telling the operator to check the variable path.
 func TestIT04_VariableNotFound(t *testing.T) {
 	applianceURL := conjurApplianceURL(t)
 	sdkErr := sdkRetrieveError(t, applianceURL, missingVariable)
@@ -110,7 +110,7 @@ func TestIT04_VariableNotFound(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Nil(t, values[missingVariable].Value)
-	assertFetchError(t, values[missingVariable].Error, providererrors.ErrCredentialMissing, "secretless.yml", sdkErr)
+	assertFetchError(t, values[missingVariable].Error, providererrors.ErrCredentialMissing, "variable path is correct", sdkErr)
 }
 
 // TestIT05_AccessDenied tests that a variable the host has no execute grant
@@ -129,7 +129,7 @@ func TestIT05_AccessDenied(t *testing.T) {
 	assert.NoError(t, values[grantedVariable].Error)
 	assert.Equal(t, secret, string(values[grantedVariable].Value))
 	assert.Nil(t, values[deniedVariable].Value)
-	assertFetchError(t, values[deniedVariable].Error, providererrors.ErrRetrieveFailed, "Conjur policy", sdkErr)
+	assertFetchError(t, values[deniedVariable].Error, providererrors.ErrRetrieveFailed, "execute privilege", sdkErr)
 }
 
 // TestIT06_TokenExpiry tests that the provider keeps providing once the TTL of

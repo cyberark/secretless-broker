@@ -238,7 +238,7 @@ func newProvider(
 	case authnModeTokenFile:
 		log.Printf("Info: Conjur provider using access token-based authentication")
 	case authnModeK8s:
-		log.Printf("Info: Conjur provider doing authentication to Conjur at endpoint %s", provider.AuthnURL)
+		log.Printf("Info: Conjur provider authenticating with endpoint %s", provider.AuthnURL)
 
 		// Load the authenticator config from the environment. This only
 		// validates the environment; logging in to Conjur happens on first use.

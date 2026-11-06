@@ -41,20 +41,21 @@ func newRetrieveError(mode authnMode, err error) error {
 		case conjurErr.Code == http.StatusUnauthorized:
 			return newCredentialFetchError(
 				providererrors.ErrAuthFailed,
-				"Conjur rejected the credentials of the Secretless identity while retrieving the variable; %s",
+				"Failed to authenticate with Conjur: %s",
 				rejectedCredentialsHint(mode),
 			)
 		case conjurErr.Code == http.StatusForbidden:
 			return newCredentialFetchError(
 				providererrors.ErrRetrieveFailed,
-				"Conjur denied access to the variable; grant the Conjur identity used by "+
-					"Secretless the execute privilege on it in Conjur policy",
+				"Conjur variable exists, but access was denied. Check that your Conjur identity "+
+					"has been granted execute privilege on the variable.",
 			)
 		case isVariableNotFound(conjurErr):
 			return newCredentialFetchError(
 				providererrors.ErrCredentialMissing,
-				"the Conjur variable was not found or has no value; check the credential's "+
-					"'get' value in secretless.yml and that the variable has a value in Conjur",
+				"The Conjur variable was not found, does not exist or has an empty value. "+
+					"Check that the variable path is correct and points to an Conjur variable "+
+					"that your role has execute permission over.",
 			)
 		case isServerUnavailable(conjurErr.Code):
 			return newCredentialFetchError(

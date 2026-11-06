@@ -53,7 +53,7 @@ func TestIT01_RetrieveSecretWithAPIKey(t *testing.T) {
 
 		require.NoError(t, err)
 		assert.Nil(t, values[missing].Value)
-		assertFetchError(t, values[missing].Error, providererrors.ErrCredentialMissing, "secretless.yml", sdkErr)
+		assertFetchError(t, values[missing].Error, providererrors.ErrCredentialMissing, "variable path is correct", sdkErr)
 	})
 
 	t.Run("Logs neither the secret nor the API key", func(t *testing.T) {

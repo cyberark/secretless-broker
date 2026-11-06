@@ -351,7 +351,7 @@ func TestProviderFactory(t *testing.T) {
 			expectedInfo := map[authnMode]string{
 				authnModeAPIKey:      "Info: Conjur provider using API key-based authentication",
 				authnModeTokenFile:   "Info: Conjur provider using access token-based authentication",
-				authnModeK8s:         "Info: Conjur provider doing authentication to Conjur at endpoint " + tc.env["CONJUR_AUTHN_URL"],
+				authnModeK8s:         "Info: Conjur provider authenticating with endpoint " + tc.env["CONJUR_AUTHN_URL"],
 				authnModeEnvironment: "Info: Conjur provider using environment-based authentication",
 			}[tc.expectedMode]
 			require.NotEmpty(t, expectedInfo, "no INFO line expected for mode %v", tc.expectedMode)
@@ -577,13 +577,13 @@ func TestGetValues_RetrieveErrors(t *testing.T) {
 			description:      "403 forbidden",
 			err:              &response.ConjurError{Code: http.StatusForbidden, Message: "Forbidden"},
 			expectedCode:     providererrors.ErrRetrieveFailed,
-			messageSubstring: "execute privilege on it in Conjur policy",
+			messageSubstring: "granted execute privilege on the variable",
 		},
 		{
 			description:      "404 not found",
 			err:              conjurNotFoundError(),
 			expectedCode:     providererrors.ErrCredentialMissing,
-			messageSubstring: "secretless.yml",
+			messageSubstring: "variable path is correct",
 		},
 		{
 			description:      "404 without a Conjur error body",
@@ -690,10 +690,10 @@ func TestGetValues_NotFoundMessageIsActionable(t *testing.T) {
 
 	require.NoError(t, err)
 	fetchErr := values["db-password"].Error
-	assertCredentialFetchError(t, fetchErr, providererrors.ErrCredentialMissing, "the Conjur variable was not found")
+	assertCredentialFetchError(t, fetchErr, providererrors.ErrCredentialMissing, "The Conjur variable was not found")
 	assertOpaque(t, fetchErr)
 	message := fetchErr.(*providererrors.CredentialFetchError).Message
-	assert.Contains(t, message, "secretless.yml")
+	assert.Contains(t, message, "variable path is correct")
 	assert.NotContains(t, strings.ToLower(message), "sdk")
 	assert.NotContains(t, message, "CONJ0", "Conjur server error text must not be exposed")
 	assert.NotContains(t, message, "/", "no file paths")
@@ -906,7 +906,7 @@ func TestGetValues_RealClient(t *testing.T) {
 			apiKey:           "api-key",
 			id:               "missing",
 			expectedCode:     providererrors.ErrCredentialMissing,
-			messageSubstring: "the Conjur variable was not found",
+			messageSubstring: "The Conjur variable was not found",
 		},
 		{
 			description:      "404 without a Conjur error body",
@@ -922,7 +922,7 @@ func TestGetValues_RealClient(t *testing.T) {
 			apiKey:           "api-key",
 			id:               "denied",
 			expectedCode:     providererrors.ErrRetrieveFailed,
-			messageSubstring: "denied access to the variable",
+			messageSubstring: "access was denied",
 		},
 		{
 			description:      "401 on login for a variable",
@@ -2041,7 +2041,7 @@ func TestProvider_EnvironmentMode_ValidStoredOIDCSession_VariableErrors_RealSDK(
 
 				wantMessage := map[int]string{
 					http.StatusBadRequest: "unexpected response",
-					http.StatusForbidden:  "denied access",
+					http.StatusForbidden:  "access was denied",
 				}[status]
 				assertCredentialFetchError(t, err, providererrors.ErrRetrieveFailed, wantMessage)
 				assert.NotContains(t, err.Error(), "conjur login", "must not be reported as a session failure")

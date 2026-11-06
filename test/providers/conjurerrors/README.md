@@ -32,7 +32,7 @@ terminates TLS in front of Conjur. The tests trust the certificate through
 ## TestIT04_VariableNotFound
 
 `missing/db-password` doesn't exist: `credential_missing`, telling the operator
-to check `secretless.yml`.
+to check the variable path.
 
 ## TestIT05_AccessDenied
 

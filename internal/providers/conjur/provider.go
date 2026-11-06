@@ -250,33 +250,55 @@ func newProvider(
 
 // selectAuthnMode returns the authentication mode of the highest-priority
 // signal present: API key, token file, K8s authenticator URL, then the
-// environment fallback.
+// environment fallback. Every other signal that is present is logged, by name,
+// as ignored.
 func selectAuthnMode(username, apiKey, tokenFile, authnURL string) authnMode {
+	var mode authnMode
 	switch {
 	case username != "" && apiKey != "":
-		if urlSupported(authnURL) {
-			log.Printf(
-				"WARN: Conjur provider found conflicting authentication settings: "+
-					"CONJUR_AUTHN_LOGIN/CONJUR_AUTHN_API_KEY and CONJUR_AUTHN_URL are both set; "+
-					"using '%s' authentication mode and ignoring CONJUR_AUTHN_URL",
-				authnModeAPIKey,
-			)
-		}
-		return authnModeAPIKey
+		mode = authnModeAPIKey
 	case tokenFile != "":
-		return authnModeTokenFile
+		mode = authnModeTokenFile
 	case urlSupported(authnURL):
-		return authnModeK8s
+		mode = authnModeK8s
 	default:
-		if authnURL != "" {
-			log.Printf(
-				"WARN: Conjur provider ignoring CONJUR_AUTHN_URL '%s': it must point at an "+
-					"authn-k8s or authn-jwt endpoint; using '%s' authentication mode",
-				authnURL, authnModeEnvironment,
-			)
-		}
-		return authnModeEnvironment
+		mode = authnModeEnvironment
 	}
+
+	if ignored := ignoredAuthnSettings(mode, username, apiKey, tokenFile, authnURL); len(ignored) > 0 {
+		log.Printf(
+			"WARN: Conjur provider using '%s' authentication mode; ignoring %s",
+			mode, strings.Join(ignored, ", "),
+		)
+	}
+	if mode == authnModeEnvironment && authnURL != "" {
+		log.Printf(
+			"WARN: Conjur provider ignoring CONJUR_AUTHN_URL '%s': it must point at an "+
+				"authn-k8s or authn-jwt endpoint; using '%s' authentication mode",
+			authnURL, mode,
+		)
+	}
+	return mode
+}
+
+// ignoredAuthnSettings returns the names of the authentication environment
+// variables that are set but not used by mode, in a fixed order. Values are
+// never returned, because they may be credentials. In the environment mode an
+// unusable CONJUR_AUTHN_URL is not returned, because selectAuthnMode logs it
+// separately.
+func ignoredAuthnSettings(mode authnMode, username, apiKey, tokenFile, authnURL string) []string {
+	var ignored []string
+	add := func(name, value string, used bool) {
+		if value != "" && !used {
+			ignored = append(ignored, name)
+		}
+	}
+
+	add("CONJUR_AUTHN_LOGIN", username, mode == authnModeAPIKey || mode == authnModeK8s)
+	add("CONJUR_AUTHN_API_KEY", apiKey, mode == authnModeAPIKey)
+	add("CONJUR_AUTHN_TOKEN_FILE", tokenFile, mode == authnModeTokenFile)
+	add("CONJUR_AUTHN_URL", authnURL, mode == authnModeK8s || mode == authnModeEnvironment)
+	return ignored
 }
 
 // GetName returns the name of the provider

@@ -219,9 +219,9 @@ func TestProviderFactory(t *testing.T) {
 		description  string
 		env          map[string]string
 		expectedMode authnMode
-		// expectedWarn lists the substrings of the single expected WARN line;
-		// nil means no WARN.
-		expectedWarn []string
+		// expectedWarns lists, for each expected WARN line, the substrings it
+		// must contain; nil means no WARN.
+		expectedWarns [][]string
 	}{
 		{
 			description: "CT-01 API key selects P1",
@@ -252,8 +252,8 @@ func TestProviderFactory(t *testing.T) {
 				"CONJUR_AUTHN_API_KEY": "api-key",
 				"CONJUR_AUTHN_URL":     server.URL + "/authn-k8s/test",
 			},
-			expectedMode: authnModeAPIKey,
-			expectedWarn: []string{"CONJUR_AUTHN_LOGIN", "CONJUR_AUTHN_API_KEY", "CONJUR_AUTHN_URL", "'api-key'"},
+			expectedMode:  authnModeAPIKey,
+			expectedWarns: [][]string{{"'api-key'", "ignoring CONJUR_AUTHN_URL"}},
 		},
 		{
 			description:  "authn-jwt URL selects P3",
@@ -261,23 +261,85 @@ func TestProviderFactory(t *testing.T) {
 			expectedMode: authnModeK8s,
 		},
 		{
-			description:  "login without API key selects P4",
-			env:          map[string]string{"CONJUR_AUTHN_LOGIN": "admin"},
-			expectedMode: authnModeEnvironment,
+			description:   "login without API key selects P4 and warns",
+			env:           map[string]string{"CONJUR_AUTHN_LOGIN": "admin"},
+			expectedMode:  authnModeEnvironment,
+			expectedWarns: [][]string{{"'environment'", "ignoring CONJUR_AUTHN_LOGIN"}},
 		},
 		{
-			description: "token file and authn-k8s URL selects P2 without warning",
+			description:   "API key without login selects P4 and warns",
+			env:           map[string]string{"CONJUR_AUTHN_API_KEY": "api-key"},
+			expectedMode:  authnModeEnvironment,
+			expectedWarns: [][]string{{"'environment'", "ignoring CONJUR_AUTHN_API_KEY"}},
+		},
+		{
+			description: "token file and authn-k8s URL selects P2 and warns",
 			env: map[string]string{
 				"CONJUR_AUTHN_TOKEN_FILE": "/run/conjur/token",
 				"CONJUR_AUTHN_URL":        server.URL + "/authn-k8s/test",
 			},
-			expectedMode: authnModeTokenFile,
+			expectedMode:  authnModeTokenFile,
+			expectedWarns: [][]string{{"'token-file'", "ignoring CONJUR_AUTHN_URL"}},
+		},
+		{
+			description: "API key and token file selects P1 and warns",
+			env: map[string]string{
+				"CONJUR_AUTHN_LOGIN":      "admin",
+				"CONJUR_AUTHN_API_KEY":    "api-key",
+				"CONJUR_AUTHN_TOKEN_FILE": "/run/conjur/token",
+			},
+			expectedMode:  authnModeAPIKey,
+			expectedWarns: [][]string{{"'api-key'", "ignoring CONJUR_AUTHN_TOKEN_FILE"}},
+		},
+		{
+			description: "API key, token file and authn-k8s URL selects P1 and warns once",
+			env: map[string]string{
+				"CONJUR_AUTHN_LOGIN":      "admin",
+				"CONJUR_AUTHN_API_KEY":    "api-key",
+				"CONJUR_AUTHN_TOKEN_FILE": "/run/conjur/token",
+				"CONJUR_AUTHN_URL":        server.URL + "/authn-k8s/test",
+			},
+			expectedMode:  authnModeAPIKey,
+			expectedWarns: [][]string{{"'api-key'", "ignoring CONJUR_AUTHN_TOKEN_FILE, CONJUR_AUTHN_URL"}},
+		},
+		{
+			description: "token file and login selects P2 and warns",
+			env: map[string]string{
+				"CONJUR_AUTHN_TOKEN_FILE": "/run/conjur/token",
+				"CONJUR_AUTHN_LOGIN":      "admin",
+			},
+			expectedMode:  authnModeTokenFile,
+			expectedWarns: [][]string{{"'token-file'", "ignoring CONJUR_AUTHN_LOGIN"}},
 		},
 		{
 			description:  "unsupported authn URL selects P4 and warns",
 			env:          map[string]string{"CONJUR_AUTHN_URL": "https://conjur/authn-k8/test"},
 			expectedMode: authnModeEnvironment,
-			expectedWarn: []string{"CONJUR_AUTHN_URL 'https://conjur/authn-k8/test'", "authn-k8s or authn-jwt", "'environment'"},
+			expectedWarns: [][]string{
+				{"CONJUR_AUTHN_URL 'https://conjur/authn-k8/test'", "authn-k8s or authn-jwt", "'environment'"},
+			},
+		},
+		{
+			description: "unsupported authn URL and login selects P4 and warns twice",
+			env: map[string]string{
+				"CONJUR_AUTHN_URL":   "https://conjur/authn-k8/test",
+				"CONJUR_AUTHN_LOGIN": "admin",
+			},
+			expectedMode: authnModeEnvironment,
+			expectedWarns: [][]string{
+				{"'environment'", "ignoring CONJUR_AUTHN_LOGIN"},
+				{"CONJUR_AUTHN_URL 'https://conjur/authn-k8/test'", "authn-k8s or authn-jwt"},
+			},
+		},
+		{
+			description: "API key and unsupported authn URL selects P1 and warns",
+			env: map[string]string{
+				"CONJUR_AUTHN_LOGIN":   "admin",
+				"CONJUR_AUTHN_API_KEY": "api-key",
+				"CONJUR_AUTHN_URL":     "https://conjur/authn-k8/test",
+			},
+			expectedMode:  authnModeAPIKey,
+			expectedWarns: [][]string{{"'api-key'", "ignoring CONJUR_AUTHN_URL"}},
 		},
 	}
 
@@ -311,16 +373,69 @@ func TestProviderFactory(t *testing.T) {
 			require.NotEmpty(t, expectedInfo, "no INFO line expected for mode %v", tc.expectedMode)
 			assert.Contains(t, logs.String(), expectedInfo)
 
-			if tc.expectedWarn == nil {
+			if tc.expectedWarns == nil {
 				assert.NotContains(t, logs.String(), "WARN")
 				return
 			}
-			assert.Equal(t, 1, strings.Count(logs.String(), "WARN:"))
-			for _, substring := range tc.expectedWarn {
-				assert.Contains(t, logs.String(), substring)
+			var warns []string
+			for _, line := range strings.Split(logs.String(), "\n") {
+				if strings.Contains(line, "WARN:") {
+					warns = append(warns, line)
+				}
+			}
+			require.Len(t, warns, len(tc.expectedWarns))
+			for i, substrings := range tc.expectedWarns {
+				for _, substring := range substrings {
+					assert.Contains(t, warns[i], substring)
+				}
 			}
 		})
 	}
+}
+
+func TestIgnoredAuthnSettings(t *testing.T) {
+	const (
+		login  = "CONJUR_AUTHN_LOGIN"
+		key    = "CONJUR_AUTHN_API_KEY"
+		file   = "CONJUR_AUTHN_TOKEN_FILE"
+		urlVar = "CONJUR_AUTHN_URL"
+	)
+	k8sURL := "https://conjur/authn-k8s/test"
+
+	testCases := []struct {
+		description                    string
+		mode                           authnMode
+		username, apiKey, tokenFile, u string
+		expected                       []string
+	}{
+		{"api-key, nothing else set", authnModeAPIKey, "admin", "k", "", "", nil},
+		{"api-key ignores token file and URL", authnModeAPIKey, "admin", "k", "/t", k8sURL, []string{file, urlVar}},
+		{"api-key ignores unsupported URL", authnModeAPIKey, "admin", "k", "", "https://x", []string{urlVar}},
+		{"token-file, nothing else set", authnModeTokenFile, "", "", "/t", "", nil},
+		{"token-file ignores login, key and URL", authnModeTokenFile, "admin", "k", "/t", k8sURL, []string{login, key, urlVar}},
+		{"k8s uses login and URL", authnModeK8s, "host/x", "", "", k8sURL, nil},
+		{"k8s ignores API key", authnModeK8s, "host/x", "k", "", k8sURL, []string{key}},
+		{"environment, nothing set", authnModeEnvironment, "", "", "", "", nil},
+		{"environment ignores lone login", authnModeEnvironment, "admin", "", "", "", []string{login}},
+		{"environment ignores lone API key", authnModeEnvironment, "", "k", "", "", []string{key}},
+		{"environment leaves URL to its own warning", authnModeEnvironment, "", "", "", "https://x", nil},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.description, func(t *testing.T) {
+			assert.Equal(t, tc.expected, ignoredAuthnSettings(tc.mode, tc.username, tc.apiKey, tc.tokenFile, tc.u))
+		})
+	}
+}
+
+func TestSelectAuthnMode_DoesNotLogCredentialValues(t *testing.T) {
+	logs := captureLog(t)
+
+	mode := selectAuthnMode("admin", "s3cr3t-api-key", "/run/conjur/token", "https://conjur/authn-k8s/test")
+
+	assert.Equal(t, authnModeAPIKey, mode)
+	assert.Contains(t, logs.String(), "ignoring CONJUR_AUTHN_TOKEN_FILE, CONJUR_AUTHN_URL")
+	assert.NotContains(t, logs.String(), "s3cr3t-api-key")
 }
 
 func TestProviderFactory_Defaults(t *testing.T) {

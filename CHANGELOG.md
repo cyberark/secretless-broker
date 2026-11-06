@@ -50,6 +50,12 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
   `share/secretless/` and provides the `brew services` launchd service
   (CNJR-15668).
 
+- The Conjur provider now logs a single WARN naming every authentication
+  environment variable (`CONJUR_AUTHN_LOGIN`, `CONJUR_AUTHN_API_KEY`,
+  `CONJUR_AUTHN_TOKEN_FILE`, `CONJUR_AUTHN_URL`) that is set but not used by
+  the selected authentication mode. Previously only a conflict between the API
+  key and `CONJUR_AUTHN_URL` was reported. Values are never logged.
+
 ### Changed
 - Nothing should go in this section, please add to the latest unreleased version
   (and update the corresponding date), or add a new version.

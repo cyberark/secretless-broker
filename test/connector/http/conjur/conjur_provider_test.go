@@ -157,8 +157,10 @@ func TestConjur_Provider_ConflictingAuthnURL(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Contains(t, logs.String(), "WARN:")
-	for _, name := range []string{"CONJUR_AUTHN_LOGIN", "CONJUR_AUTHN_API_KEY", "CONJUR_AUTHN_URL"} {
-		assert.Contains(t, logs.String(), name)
+	assert.Contains(t, logs.String(), "ignoring CONJUR_AUTHN_URL")
+	// The API key settings are used by the selected mode, so they are not ignored.
+	for _, name := range []string{"CONJUR_AUTHN_LOGIN", "CONJUR_AUTHN_API_KEY"} {
+		assert.NotContains(t, logs.String(), name)
 	}
 
 	t.Run("Provides", testutils.CanProvide(provider, "db/password", "secret"))

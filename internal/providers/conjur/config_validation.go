@@ -48,7 +48,7 @@ func classifyLoadError(err error, path string) error {
 
 // validateConfig reports every problem in a loaded configuration that would
 // stop the provider from reaching Conjur: a missing appliance URL or account,
-// and an appliance URL that does not resolve to https://. fileExists says
+// and an appliance URL whose scheme is not https (see usesHTTPS). fileExists says
 // whether a .conjurrc was found, because without one the operator has to be
 // told where it was looked for. A missing .conjurrc is not an error by itself,
 // since the configuration may come entirely from the environment.
@@ -57,7 +57,7 @@ func validateConfig(config conjurapi.Config, path string, fileExists bool) error
 
 	if config.ApplianceURL == "" {
 		problems = append(problems, "missing appliance URL (appliance_url in "+displayPath(path)+" or CONJUR_APPLIANCE_URL)")
-	} else if !strings.HasPrefix(strings.ToLower(config.BaseURL()), "https://") {
+	} else if !usesHTTPS(config) {
 		problems = append(problems, "appliance URL must use https:// "+
 			"(include the scheme in appliance_url or CONJUR_APPLIANCE_URL, "+
 			"or set CONJUR_SSL_CERTIFICATE or CONJUR_CERT_FILE)")
@@ -70,6 +70,19 @@ func validateConfig(config conjurapi.Config, path string, fileExists bool) error
 		return nil
 	}
 	return newConfigProblemsError(path, fileExists, problems)
+}
+
+// usesHTTPS reports whether requests to the appliance URL will use https. The
+// scheme is read from the raw URL, because that is what conjurapi sends
+// requests to. Config.BaseURL() is not used: it matches "http" case-sensitively,
+// so "HTTP://host" with a certificate set becomes "https://HTTP://host" and
+// would look like https while the request goes out over http. A URL without a
+// scheme is https only if a certificate is configured.
+func usesHTTPS(config conjurapi.Config) bool {
+	if scheme, _, found := strings.Cut(config.ApplianceURL, "://"); found {
+		return strings.EqualFold(scheme, "https")
+	}
+	return config.IsHttps()
 }
 
 // validateAuthnURL reports a CONJUR_AUTHN_URL that is not https://. It is only

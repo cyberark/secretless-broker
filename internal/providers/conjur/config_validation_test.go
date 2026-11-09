@@ -129,6 +129,48 @@ func TestValidateConfig(t *testing.T) {
 			fileExists:  true,
 		},
 		{
+			description: "uppercase http scheme with an inline certificate is rejected",
+			config:      conjurapi.Config{ApplianceURL: "HTTP://conjur.example.com", Account: "dev", SSLCert: "pem"},
+			fileExists:  true,
+			wantContain: []string{"must use https://"},
+			wantAbsent:  []string{"conjur.example.com"},
+		},
+		{
+			description: "mixed-case http scheme with a certificate file is rejected",
+			config:      conjurapi.Config{ApplianceURL: "Http://conjur.example.com", Account: "dev", SSLCertPath: "/x"},
+			fileExists:  true,
+			wantContain: []string{"must use https://"},
+			wantAbsent:  []string{"conjur.example.com"},
+		},
+		{
+			description: "mixed-case http scheme without a certificate is rejected",
+			config:      conjurapi.Config{ApplianceURL: "hTTp://conjur.example.com", Account: "dev"},
+			fileExists:  true,
+			wantContain: []string{"must use https://"},
+		},
+		{
+			description: "non-http scheme with a certificate is rejected",
+			config:      conjurapi.Config{ApplianceURL: "ftp://conjur.example.com", Account: "dev", SSLCert: "pem"},
+			fileExists:  true,
+			wantContain: []string{"must use https://"},
+		},
+		{
+			description: "uppercase https scheme is valid",
+			config:      conjurapi.Config{ApplianceURL: "HTTPS://conjur.example.com", Account: "dev"},
+			fileExists:  true,
+		},
+		{
+			description: "scheme-less host:port with a certificate resolves to https",
+			config:      conjurapi.Config{ApplianceURL: "conjur.example.com:8443", Account: "dev", SSLCert: "pem"},
+			fileExists:  true,
+		},
+		{
+			description: "scheme-less host:port without a certificate would use http",
+			config:      conjurapi.Config{ApplianceURL: "conjur.example.com:8443", Account: "dev"},
+			fileExists:  true,
+			wantContain: []string{"must use https://"},
+		},
+		{
 			description: "every problem is listed in one message",
 			config:      conjurapi.Config{ApplianceURL: "http://conjur.example.com"},
 			fileExists:  true,
@@ -154,6 +196,10 @@ func TestValidateConfig(t *testing.T) {
 }
 
 func TestValidateAuthnURL(t *testing.T) {
+	t.Run("uppercase https is accepted", func(t *testing.T) {
+		assert.NoError(t, validateAuthnURL("HTTPS://conjur.example.com/authn-k8s/prod"))
+	})
+
 	t.Run("https is accepted", func(t *testing.T) {
 		assert.NoError(t, validateAuthnURL("https://conjur.example.com/authn-k8s/prod"))
 	})

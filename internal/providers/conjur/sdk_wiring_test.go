@@ -289,7 +289,7 @@ func newSDKProvider(
 	if wrap != nil {
 		tokenFile := p.k8sTokenFile
 		p.newAuthenticator = func(conf authnConfig.Configuration) (authenticator.Authenticator, error) {
-			token, err := file.NewAccessToken(tokenFile)
+			token, err := file.NewAccessToken(tokenFile, file.WithAtomicWrite())
 			if err != nil {
 				return nil, err
 			}

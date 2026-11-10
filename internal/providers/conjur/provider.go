@@ -13,6 +13,7 @@ import (
 	"github.com/cenkalti/backoff"
 	"github.com/cyberark/conjur-api-go/conjurapi"
 	"github.com/cyberark/conjur-api-go/conjurapi/authn"
+	"github.com/cyberark/conjur-authn-k8s-client/pkg/access_token/file"
 	"github.com/cyberark/conjur-authn-k8s-client/pkg/authenticator"
 	authnConfig "github.com/cyberark/conjur-authn-k8s-client/pkg/authenticator/config"
 	sbversion "github.com/cyberark/secretless-broker/pkg/secretless"
@@ -117,14 +118,15 @@ type Provider struct {
 	initErr      error
 	initFailedAt time.Time
 
-	// K8s in-process mode. The authenticator writes the token file atomically
-	// (a temporary file renamed over it; this needs a conjur-authn-k8s-client
-	// that does so), so readers of the file need no lock: requests are never
-	// blocked by a refresh, and a refresh never waits for requests. Requests
-	// are served from the cached token while a refresh is in progress or
-	// hanging. Caveat: where the token file is a single-file mount, the SDK
-	// falls back to a non-atomic write, and a reader can then see a partial
-	// token.
+	// K8s in-process mode. The broker always opts in to atomic writes of the
+	// token file (a temporary file renamed over it), through the default
+	// authenticator factory, and there is no fallback to an in-place write.
+	// Readers of the file therefore need no lock: requests are never blocked by
+	// a refresh, and a refresh never waits for requests. Requests are served
+	// from the cached token while a refresh is in progress or hanging. A failed
+	// atomic write returns CAKC084 and is retried with backoff. The token
+	// directory must be writable and support rename, and a single-file mount
+	// (e.g. a subPath) of the token file is unsupported.
 	k8sTokenFile     string
 	newAuthenticator authenticatorFactory
 	refresh          refreshOptions
@@ -210,7 +212,7 @@ func newProvider(
 		clientFactory:     clientFactory,
 		storageModeSetter: storageModeSetter,
 		k8sTokenFile:      authenticatorTokenFile,
-		newAuthenticator:  authenticator.NewAuthenticator,
+		newAuthenticator:  newDefaultAuthenticator,
 		refresh:           refreshOptions{newBackOff: newDefaultBackOff},
 		closeTimeout:      defaultCloseTimeout,
 	}
@@ -339,10 +341,10 @@ func (p *Provider) GetValue(id string) ([]byte, error) {
 }
 
 // retrieveSecret retrieves a secret with client. It takes no lock: the SDK
-// re-reads the token file whenever it has changed, and the authenticator
-// writes that file atomically, so the read never sees a partial write. A
-// request is never blocked by a refresh, and a refresh never waits for a
-// request.
+// re-reads the token file whenever it has changed, and the broker always
+// writes that file atomically (see newDefaultAuthenticator), so the read never
+// sees a partial write. A request is never blocked by a refresh, and a refresh
+// never waits for a request.
 func (p *Provider) retrieveSecret(client ConjurClient, variableID string) ([]byte, error) {
 	return client.RetrieveSecret(variableID)
 }
@@ -518,8 +520,23 @@ func (p *Provider) setStorageModeAndLoadConfig() (conjurapi.Config, error) {
 	return conjurapi.LoadConfig()
 }
 
+// newDefaultAuthenticator is the default authenticatorFactory. The broker always
+// opts in to atomic writes of the token file, independently of
+// CONJUR_TOKEN_ATOMIC_WRITE. There is no fallback to an in-place write: a failed
+// atomic write returns CAKC084 and is retried with backoff.
+func newDefaultAuthenticator(conf authnConfig.Configuration) (authenticator.Authenticator, error) {
+	token, err := file.NewAccessToken(conf.GetTokenFilePath(), file.WithAtomicWrite())
+	if err != nil {
+		return nil, err
+	}
+	return authenticator.NewAuthenticatorWithAccessToken(conf, token)
+}
+
 // newK8sClient logs in to Conjur with the Kubernetes authenticator, creates a
-// client from the resulting token file and starts the token refresh loop.
+// client from the resulting token file and starts the token refresh loop. The
+// authenticator writes the token file atomically (the broker always opts in,
+// see newDefaultAuthenticator). The token directory must be writable and
+// support rename, and the token file must not be a single-file mount.
 func (p *Provider) newK8sClient() (ConjurClient, error) {
 	conjurAuthenticator, err := p.newAuthenticator(p.AuthenticatorConfig)
 	if err != nil {
@@ -550,7 +567,7 @@ func (p *Provider) newK8sClient() (ConjurClient, error) {
 }
 
 // newK8sTokenClient constructs a client from the K8s token file and loads the
-// token into memory. It takes no lock: the authenticator writes the token file
+// token into memory. It takes no lock: the broker always writes the token file
 // atomically, so the file is never read half written. The client reads the file
 // again during a request if it has changed, likewise without a lock.
 func (p *Provider) newK8sTokenClient() (ConjurClient, error) {

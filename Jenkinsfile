@@ -165,23 +165,19 @@ pipeline {
       }
     }
 
-    stage('Update Submodules') {
-      steps {
-        script {
-          infraPoolConnect(INFRAPOOL_EXECUTORV2_AGENT_0) { infrapool ->
-            infrapool.agentSh 'git submodule update --init --recursive'
-          }
-        }
-      }
-    }
-
     stage('Get latest upstream dependencies') {
       steps {
         script {
+          // updatePrivateGoDependencies runs `go mod tidy` locally on this
+          // agent, not on the infrapool. go.mod replaces go-mssqldb with the
+          // ./third_party/go-mssqldb submodule, so it must be checked out here.
+          sh 'git submodule update --init --recursive'
+          updatePrivateGoDependencies("${WORKSPACE}/go.mod")
+
           infraPoolConnect(INFRAPOOL_EXECUTORV2_AGENT_0) { infrapool ->
-            updatePrivateGoDependencies("${WORKSPACE}/go.mod")
-            infrapool.agentPut from: "vendor", to "${WORKSPACE}"
-            infrapool.agentPut from: "go.*", to "${WORKSPACE}"
+            infrapool.agentPut from: "third_party/go-mssqldb", to: "${WORKSPACE}/third_party"
+            infrapool.agentPut from: "vendor", to: "${WORKSPACE}"
+            infrapool.agentPut from: "go.*", to: "${WORKSPACE}"
             infrapool.agentPut from: "/root/go", to: "/var/lib/jenkins"
           }
         }

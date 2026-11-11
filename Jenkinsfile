@@ -179,7 +179,10 @@ pipeline {
       steps {
         script {
           infraPoolConnect(INFRAPOOL_EXECUTORV2_AGENT_0) { infrapool ->
-            updateGoDependencies(infrapool, "${WORKSPACE}/go.mod")
+            updatePrivateGoDependencies("${WORKSPACE}/go.mod")
+            infrapool.agentPut from: "vendor", to "${WORKSPACE}"
+            infrapool.agentPut from: "go.*", to "${WORKSPACE}"
+            infrapool.agentPut from: "/root/go", to: "/var/lib/jenkins"
           }
         }
       }

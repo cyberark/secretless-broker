@@ -23,7 +23,10 @@ ENV GOOS=linux \
 COPY go.mod go.sum /secretless/
 COPY third_party/ /secretless/third_party
 
-COPY vendor/ /secretless/vendor/
+# vendor/ exists only when CI vendored the private dependencies (see
+# Jenkinsfile). The [r] glob lets this COPY match nothing locally, where Go
+# falls back to downloading modules.
+COPY vendo[r]/ /secretless/vendor/
 
 # Compile Delve (for debugging)
 RUN go install github.com/go-delve/delve/cmd/dlv@latest

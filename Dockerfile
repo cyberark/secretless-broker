@@ -23,7 +23,7 @@ ENV GOOS=linux \
 COPY go.mod go.sum /secretless/
 COPY third_party/ /secretless/third_party
 
-RUN go mod download
+COPY vendor/ /secretless/vendor/
 
 # secretless source files
 COPY ./cmd /secretless/cmd

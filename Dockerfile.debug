@@ -23,7 +23,7 @@ ENV GOOS=linux \
 COPY go.mod go.sum /secretless/
 COPY third_party/ /secretless/third_party
 
-RUN go mod download
+COPY vendor/ /secretless/vendor/
 
 # Compile Delve (for debugging)
 RUN go install github.com/go-delve/delve/cmd/dlv@latest

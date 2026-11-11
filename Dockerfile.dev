@@ -49,7 +49,7 @@ RUN go install github.com/jstemmer/go-junit-report@latest && \
 COPY go.mod go.sum /secretless/
 COPY third_party/ /secretless/third_party
 
-RUN go mod download
+COPY vendor/ /secretless/vendor/
 
 # TODO: all the stuff below this line is not needed
 # this image should just be a development environment for Secretless

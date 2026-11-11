@@ -1,6 +1,5 @@
 .git
 secretless
-vendor
 doc/full-demo/myapp/myapp
 
 *.sw[po]

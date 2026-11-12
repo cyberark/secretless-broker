@@ -29,6 +29,11 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 ### Changed
 - Nothing should go in this section, please add to the latest unreleased version
   (and update the corresponding date), or add a new version.
+- The Conjur provider's Kubernetes in-process mode now writes the access token
+  file atomically (temp file + rename), so requests never read a partially
+  written token. This requires a writable token directory and a token file that
+  is not a single-file mount (e.g. a `subPath`); otherwise authentication fails
+  with `CAKC084` (CNJR-15661).
 
 ## [2.0.1] - 2026-10-21
 

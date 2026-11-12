@@ -2,6 +2,7 @@ package proxyservice
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strings"
@@ -49,7 +50,8 @@ func (s *proxyServices) Start() error {
 	return nil
 }
 
-// Stop stops all proxy services
+// Stop stops all proxy services, then closes the providers of the resolver
+// that need it.
 func (s *proxyServices) Stop() error {
 	var stopFailures []string
 
@@ -57,6 +59,12 @@ func (s *proxyServices) Stop() error {
 	for _, svc := range s.runningServices {
 		err := svc.Stop()
 		if err != nil {
+			stopFailures = append(stopFailures, err.Error())
+		}
+	}
+
+	if closer, ok := s.resolver.(io.Closer); ok {
+		if err := closer.Close(); err != nil {
 			stopFailures = append(stopFailures, err.Error())
 		}
 	}

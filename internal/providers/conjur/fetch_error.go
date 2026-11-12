@@ -259,8 +259,11 @@ func isBadRequest(err error) bool {
 }
 
 // newK8sAuthenticateError is returned when the Kubernetes authenticator cannot
-// obtain an access token from Conjur. The cause is logged by the caller, so no
-// SDK strings cross the provider boundary.
+// obtain an access token from Conjur, when the token cannot be loaded from the
+// K8s token file, or when the provider was closed (shutdown or config reload)
+// during initialisation; in the last case the operator hint does not apply and
+// the logged WARN identifies the cause. The cause is logged by the caller, so
+// no SDK strings cross the provider boundary.
 func newK8sAuthenticateError() error {
 	return newCredentialFetchError(
 		providererrors.ErrAuthFailed,

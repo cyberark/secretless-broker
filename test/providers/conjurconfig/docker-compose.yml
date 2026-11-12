@@ -1,0 +1,11 @@
+# No Conjur server: every failure these tests provoke happens before the Conjur
+# provider makes a network call.
+services:
+  test:
+    image: secretless-dev
+    command: go test -tags integration -v -covermode=atomic -coverpkg="../../../..." -coverprofile="/test-coverage/cover.out" ./test/providers/conjurconfig
+    user: secretless
+    environment:
+      SB_RUN_COVERAGE: "true"
+    volumes:
+      - ./test-coverage:/test-coverage

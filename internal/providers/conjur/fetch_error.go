@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/cyberark/conjur-api-go/conjurapi/response"
 
@@ -201,14 +202,54 @@ func newClientConfigError() error {
 	)
 }
 
-// newConfigError is returned when the Conjur configuration cannot be loaded.
-// The SDK error is logged by the caller rather than put in the message, so no
-// SDK strings cross the provider boundary.
-func newConfigError() error {
+// newConfigUnreadableError is returned when the .conjurrc exists but the
+// provider is not permitted to read it. The SDK error is logged by the caller
+// rather than put in the message, so no SDK strings cross the provider
+// boundary. The path is operator-side configuration, not client-influenced.
+func newConfigUnreadableError(path string) error {
 	return newCredentialFetchError(
 		providererrors.ErrConfigInvalid,
-		"Conjur configuration could not be loaded; check that ~/.conjurrc "+
-			"(or the file named by CONJURRC) is readable and valid YAML",
+		"Conjur configuration file %s is not readable; check its permissions, "+
+			"or point CONJURRC at a file Secretless can read",
+		displayPath(path),
+	)
+}
+
+// newConfigYAMLError is returned when the .conjurrc cannot be parsed. The
+// parser's message, with its line and column, is logged by the caller only.
+func newConfigYAMLError(path string) error {
+	return newCredentialFetchError(
+		providererrors.ErrConfigInvalid,
+		"Conjur configuration file %s is not valid YAML; fix it, "+
+			"or point CONJURRC at a valid file",
+		displayPath(path),
+	)
+}
+
+// newConfigProblemsError is returned when the loaded configuration has missing
+// or unusable settings. Each problem names the .conjurrc key and the
+// environment variable that would fix it; none repeats a configured value. A
+// missing .conjurrc is named first, because it is why the settings are missing.
+func newConfigProblemsError(path string, fileExists bool, problems []string) error {
+	prefix := ""
+	if !fileExists {
+		prefix = "no .conjurrc found at " + displayPath(path) + "; "
+	}
+	return newCredentialFetchError(
+		providererrors.ErrConfigInvalid,
+		"Conjur configuration is invalid: %s%s",
+		prefix,
+		strings.Join(problems, "; "),
+	)
+}
+
+// newAuthnURLError is returned in the Kubernetes authenticator mode when
+// CONJUR_AUTHN_URL is not https://. The URL is not repeated in the message.
+func newAuthnURLError() error {
+	return newCredentialFetchError(
+		providererrors.ErrConfigInvalid,
+		"CONJUR_AUTHN_URL must use https:// so that the authenticator's credentials "+
+			"are not sent in clear text",
 	)
 }
 

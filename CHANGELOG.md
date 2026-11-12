@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 ## [Unreleased]
 
 ### Security
+- **Breaking:** The Conjur provider now rejects an Appliance or K8s Authentication
+  URL that does not use HTTPS (CNJR-15664). The scheme is read from the URL as
+  written and compared case-insensitively, so a URL such as `HTTP://host` cannot
+  pass as HTTPS when a certificate is configured.
+- The Conjur provider now reports broken or invalid configuration upon first
+  required Conjur request instead of at startup (CNJR-15664).
 - The http connector now sends generic client-facing errors (e.g. "upstream
   connection failed") for credential retrieval, request preparation and
   upstream connection failures, instead of provider or internal error text.

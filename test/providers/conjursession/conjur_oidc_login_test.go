@@ -150,6 +150,7 @@ func oidcLogin(t *testing.T, applianceURL string) []byte {
 
 	client, err := conjurapi.NewClient(conjurapi.Config{
 		ApplianceURL:      applianceURL,
+		SSLCertPath:       os.Getenv("CONJUR_CERT_FILE"),
 		Account:           account,
 		AuthnType:         "oidc",
 		ServiceID:         serviceID,
@@ -240,6 +241,7 @@ func adminClient(t *testing.T, applianceURL, apiKey string) *conjurapi.Client {
 	client, err := conjurapi.NewClientFromKey(
 		conjurapi.Config{
 			ApplianceURL:      applianceURL,
+			SSLCertPath:       os.Getenv("CONJUR_CERT_FILE"),
 			Account:           account,
 			CredentialStorage: conjurapi.CredentialStorageNone,
 		},

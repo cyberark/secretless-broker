@@ -11,6 +11,18 @@ $ export CONJUR_DATA_KEY=$(docker run --rm cyberark/conjur data-key generate)
 $ docker compose up -d conjur
 ```
 
+The Conjur provider only talks to an `https://` appliance URL, and Conjur OSS
+serves plain HTTP, so the environment also has a TLS front end, `conjur-tls`
+(nginx). `./start` generates a throwaway certificate for it in `conjur-tls-certs/`
+(git-ignored, removed by `./stop`). Use `./start` rather than `docker compose up`
+if you want the provider to work; `.env` then has the two addresses:
+
+- `CONJUR_APPLIANCE_URL` and `CONJUR_CERT_FILE`: the TLS address, for the
+  provider (`TestConjur_Provider*`).
+- `CONJUR_HTTP_URL`: Conjur's plain-HTTP address, for the Conjur connector
+  (`TestConjur_Handler`). The HTTP proxy can't tunnel HTTPS, so it can only add
+  the `Authorization` header to a request that it can read.
+
 Next, run `secretless-broker` in a terminal:
 
 ```sh-session

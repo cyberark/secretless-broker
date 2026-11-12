@@ -19,6 +19,20 @@ services:
     depends_on:
       - pg
 
+  # The Conjur provider only talks to an https:// appliance URL. Conjur OSS
+  # serves plain HTTP, so nginx terminates TLS in front of it. The Conjur
+  # connector (TestConjur_Handler) still reaches Conjur at http://conjur,
+  # because the HTTP proxy can't tunnel HTTPS.
+  conjur-tls:
+    image: nginx:stable-alpine
+    ports:
+      - 443
+    volumes:
+      - ../../../util/conjur-tls/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./conjur-tls-certs:/tls:ro
+    depends_on:
+      - conjur
+
   client:
     image: cyberark/conjur-cli:5
     depends_on:
@@ -35,28 +49,43 @@ services:
     entrypoint: "/usr/local/bin/secretless-broker -test.v -test.run ^TestCoverage$$ -test.coverprofile=/test-coverage/cover.out"
     environment:
       SB_RUN_COVERAGE: "true"
-      CONJUR_APPLIANCE_URL: http://conjur
+      CONJUR_APPLIANCE_URL: https://conjur-tls
+      CONJUR_CERT_FILE: /tls/conjur.pem
       CONJUR_ACCOUNT: dev
       CONJUR_AUTHN_LOGIN: admin
       CONJUR_AUTHN_API_KEY:
     volumes:
       - ./secretless.yml:/secretless.yml
+      - ./conjur-tls-certs:/tls:ro
       - ./test-coverage:/test-coverage
+    depends_on:
+      - conjur
+      - conjur-tls
 
   test:
     image: secretless-dev
     command: env http_proxy=http://secretless:8080 go test -v ./test/connector/http/conjur
     environment:
-      CONJUR_APPLIANCE_URL: http://conjur
+      # The provider tests (TestConjur_Provider*) use the TLS front end;
+      # TestConjur_Handler goes through the proxy to CONJUR_HTTP_URL.
+      CONJUR_APPLIANCE_URL: https://conjur-tls
+      CONJUR_CERT_FILE: /tls/conjur.pem
+      CONJUR_HTTP_URL: http://conjur
       CONJUR_ACCOUNT: dev
+    volumes:
+      - ./conjur-tls-certs:/tls:ro
     depends_on:
       - conjur
+      - conjur-tls
       - secretless
 
   dev:
     image: secretless-dev
     environment:
-      CONJUR_APPLIANCE_URL: http://conjur
+      CONJUR_APPLIANCE_URL: https://conjur-tls
+      CONJUR_CERT_FILE: /tls/conjur.pem
+      CONJUR_HTTP_URL: http://conjur
       CONJUR_ACCOUNT: dev
     volumes:
       - ../../../..:/secretless
+      - ./conjur-tls-certs:/tls:ro

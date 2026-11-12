@@ -267,6 +267,7 @@ func addSecrets(t *testing.T, applianceURL string) {
 func sdkConfig(applianceURL string) conjurapi.Config {
 	return conjurapi.Config{
 		ApplianceURL:      applianceURL,
+		SSLCertPath:       os.Getenv("CONJUR_CERT_FILE"),
 		Account:           account,
 		CredentialStorage: conjurapi.CredentialStorageNone,
 	}

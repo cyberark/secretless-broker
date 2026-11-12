@@ -11,14 +11,23 @@ only has `read` on `denied/db-password`.
 
 ## TestIT03_ConjurUnreachable
 
-Conjur is also attached, as `conjur2`, to the `blocked` network, which the test
-service isn't attached to. `./start` checks that Conjur works at
-`http://conjur2` on that network, so the provider, pointed at it, fails only
+The TLS front end of Conjur (`conjur-tls`) is also attached, as `conjur2`, to the
+`blocked` network, which the test service isn't attached to. `./start` checks
+that Conjur works at `https://conjur2` on that network, so the provider, pointed at it, fails only
 because of the network rule: Docker's DNS has no record of the name on the test
 service's network. The provider reports `retrieve_failed`, telling the operator
 to check the URL and network or VPN connectivity. A service using another
 provider resolves from the same resolver, and the same variable is provided
 from the endpoint that isn't blocked.
+
+## TLS
+
+The Conjur provider only talks to an `https://` appliance URL, and Conjur OSS
+serves plain HTTP. `./start` generates a throwaway certificate in
+`conjur-tls-certs/` (git-ignored, removed by `./stop`) that names `conjur-tls`,
+`localhost` and `conjur2`, and starts an nginx service, `conjur-tls`, that
+terminates TLS in front of Conjur. The tests trust the certificate through
+`CONJUR_CERT_FILE`.
 
 ## TestIT04_VariableNotFound
 

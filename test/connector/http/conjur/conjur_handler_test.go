@@ -15,9 +15,14 @@ import (
 
 // TestConjur_Handler verifies that Conjur API requests which are proxied through the Secretless
 // handler do not require authentication credentials.
+//
+// The request goes to CONJUR_HTTP_URL, Conjur's plain-HTTP address, not to the
+// https:// CONJUR_APPLIANCE_URL that the Conjur provider requires: the HTTP
+// proxy can't tunnel HTTPS (it rejects CONNECT), so it can only add the
+// Authorization header to a request it can read.
 func TestConjur_Handler(t *testing.T) {
 	t.Run("Can fetch a variable value", func(t *testing.T) {
-		variableURL := fmt.Sprintf("%s/secrets/%s/variable/db/password", os.Getenv("CONJUR_APPLIANCE_URL"), os.Getenv("CONJUR_ACCOUNT"))
+		variableURL := fmt.Sprintf("%s/secrets/%s/variable/db/password", os.Getenv("CONJUR_HTTP_URL"), os.Getenv("CONJUR_ACCOUNT"))
 
 		req, err := http.NewRequest(
 			"GET",

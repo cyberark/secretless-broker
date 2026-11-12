@@ -45,6 +45,15 @@ Neither test makes the provider refresh a session: it can't, since the refresh
 needs an authorization code that is single-use, and the provider only reads
 what `conjur login` stored.
 
+## TLS
+
+The Conjur provider only talks to an `https://` appliance URL, and Conjur OSS
+serves plain HTTP. `./start` generates a throwaway certificate in
+`conjur-tls-certs/` (git-ignored, removed by `./stop`) and starts an nginx
+service, `conjur-tls`, that terminates TLS in front of Conjur. The tests reach
+Conjur at `CONJUR_APPLIANCE_URL` (`https://conjur-tls`) and trust the
+certificate through `CONJUR_CERT_FILE`.
+
 ## Running
 
 ```sh

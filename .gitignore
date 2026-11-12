@@ -25,6 +25,9 @@ vendor
 *.so
 *.sw[po]
 
+# Throwaway TLS certificates and keys that integration tests generate per run
+test/**/conjur-tls-certs/
+
 # Demo temp files
 demo/**/proxy_tls
 demo/**/myapp

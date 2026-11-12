@@ -17,18 +17,31 @@ services:
       RAILS_ENV: development
     ports:
       - 80
-    networks:
-      default:
-      # IT-03: Conjur is only known as conjur2 on this network, which the test
-      # service isn't attached to. Conjur's development configuration only
-      # accepts Host names matching /conjur[0-9]*/.
-      blocked:
-        aliases:
-          - conjur2
     volumes:
       - .:/work
     depends_on:
       - pg
+
+  # The Conjur provider only talks to an https:// appliance URL. Conjur OSS
+  # serves plain HTTP, so nginx terminates TLS in front of it.
+  conjur-tls:
+    image: nginx:stable-alpine
+    ports:
+      - 443
+    networks:
+      default:
+      # IT-03: Conjur is only known as conjur2 on this network, which the test
+      # service isn't attached to. nginx sends Conjur's own name as the Host,
+      # because Conjur's development configuration only accepts Host names
+      # matching /conjur[0-9]*/.
+      blocked:
+        aliases:
+          - conjur2
+    volumes:
+      - ../../util/conjur-tls/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./conjur-tls-certs:/tls:ro
+    depends_on:
+      - conjur
 
   test:
     image: secretless-dev
@@ -36,13 +49,16 @@ services:
     user: secretless
     environment:
       SB_RUN_COVERAGE: "true"
-      CONJUR_APPLIANCE_URL: http://conjur
+      CONJUR_APPLIANCE_URL: https://conjur-tls
+      CONJUR_CERT_FILE: /tls/conjur.pem
       CONJUR_ACCOUNT: dev
-      BLOCKED_CONJUR_APPLIANCE_URL: http://conjur2
+      BLOCKED_CONJUR_APPLIANCE_URL: https://conjur2
     volumes:
       - ./test-coverage:/test-coverage
+      - ./conjur-tls-certs:/tls:ro
     depends_on:
       - conjur
+      - conjur-tls
 
 networks:
   blocked:

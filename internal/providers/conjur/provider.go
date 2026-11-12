@@ -90,6 +90,10 @@ func newDefaultBackOff() *backoff.ExponentialBackOff {
 // Provider is closed by the Provider Engine to stop the K8s token refresh.
 var _ io.Closer = (*Provider)(nil)
 
+// ConfigLoader loads the Conjur configuration from the .conjurrc file and the
+// environment. It is conjurapi.LoadConfig unless a test replaces it.
+type ConfigLoader func() (conjurapi.Config, error)
+
 // Provider provides data values from the Conjur vault.
 type Provider struct {
 	// Data related to Provider config
@@ -111,6 +115,8 @@ type Provider struct {
 	tokenFile         string
 	clientFactory     ClientFactory
 	storageModeSetter StorageModeSetter
+	// configLoader is nil for the default, conjurapi.LoadConfig.
+	configLoader ConfigLoader
 
 	// initMu serializes the construction of Conjur on first use.
 	initMu sync.Mutex
@@ -429,6 +435,10 @@ func (p *Provider) newConjurClient() (ConjurClient, error) {
 		return nil, err
 	}
 	if p.mode == authnModeK8s {
+		if err := validateAuthnURL(p.AuthnURL); err != nil {
+			log.Printf("ERROR: Conjur provider CONJUR_AUTHN_URL is not https://")
+			return nil, err
+		}
 		return p.newK8sClient()
 	}
 
@@ -456,10 +466,11 @@ func (p *Provider) newConjurClient() (ConjurClient, error) {
 // token, certificate or JWT authentication set, because the SDK creates an
 // empty ~/.netrc whenever it opens file storage, read-only or not.
 func (p *Provider) loadConfig() error {
+	path := conjurrcPath()
 	config, err := p.setStorageModeAndLoadConfig()
 	if err != nil {
 		log.Printf("ERROR: Conjur provider could not load configuration: %s", err)
-		return newConfigError()
+		return classifyLoadError(err, path)
 	}
 	// The setter above only sets the SDK's default, which the environment can
 	// override. The mode set here on the loaded configuration is the one the
@@ -473,8 +484,14 @@ func (p *Provider) loadConfig() error {
 	// LoadConfig doesn't fail for a missing ~/.conjurrc, so an incomplete
 	// configuration (e.g. no appliance URL) would otherwise fail in the
 	// client constructor, which validates it, and be reported as a missing
-	// session (environment mode) or as an SDK error. A copy is validated, because Validate
-	// changes the configuration it is called on.
+	// session (environment mode) or as an SDK error. The checks below name the
+	// setting to fix; the SDK's own validation is the catch-all for the rest.
+	if err := validateConfig(config, path, conjurrcExists(path)); err != nil {
+		log.Printf("ERROR: Conjur provider configuration is invalid: %s", err)
+		return err
+	}
+	// A copy is validated, because Validate changes the configuration it is
+	// called on.
 	validated := config
 	if err := validated.Validate(); err != nil {
 		log.Printf("ERROR: Conjur provider configuration is invalid: %s", err)
@@ -517,6 +534,9 @@ func (p *Provider) setStorageModeAndLoadConfig() (conjurapi.Config, error) {
 	storageModeMu.Lock()
 	defer storageModeMu.Unlock()
 	p.storageModeSetter(conjurapi.CredentialStorageModeReadOnly)
+	if p.configLoader != nil {
+		return p.configLoader()
+	}
 	return conjurapi.LoadConfig()
 }
 

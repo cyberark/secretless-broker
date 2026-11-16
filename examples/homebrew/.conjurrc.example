@@ -1,0 +1,17 @@
+# .conjurrc - Conjur connection settings for Secretless Broker
+#
+# Only needed for Conjur-backed services. Copy to ~/.conjurrc and edit, then run
+# `conjur login` so Secretless can read your session.
+#
+# Secretless looks for this file at $CONJURRC, otherwise at ~/.conjurrc. A
+# launchd service (brew services) does not inherit your shell environment, so if
+# you keep the file elsewhere, add CONJURRC to the service environment (see the
+# caveats printed by `brew info secretless-broker`).
+---
+# Use an https:// URL.
+appliance_url: https://conjur.example.com
+account: myaccount
+# If you log in with something other than username/password (for example OIDC
+# or LDAP), also set authn_type and service_id to match your `conjur login`.
+# Optional: path to the Conjur server certificate if it is not publicly trusted.
+# cert_file: /Users/you/.conjur-ca.pem

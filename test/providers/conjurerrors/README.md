@@ -61,4 +61,10 @@ The tests are tagged `integration`. To run them from the host instead, after
 
 ```sh
 go test -race -tags integration -v ./test/providers/conjurerrors -run "TestIT0[3-6]"
+go test -race -tags integration -v ./test/providers/conjurerrors -run "TestIT1[23]"
 ```
+
+IT-12 and IT-13 (`conjur_relay_test.go`) run the broker in-process against the
+same Conjur. IT-12 checks that a fetched value appears in no log output, plain or
+URL-, path-, or base64-encoded. IT-13 cuts a TCP proxy between the broker and Conjur after startup,
+and checks that the HTTP client gets a structured 502 rather than a reset.

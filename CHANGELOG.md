@@ -34,13 +34,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ### Added
 - The release archives (all platforms) now include starter configuration templates
-  (`examples/homebrew/secretless.yml.example` and `.conjurrc.example`), and
-  the goreleaser `brews:` section now generates a Homebrew formula with a
-  `brew services` launchd service (`run_at_load` false, keep alive, log file in
-  the Homebrew `var/log` directory), caveats and a license. The templates are
-  installed to `share/secretless/`. `skip_upload` is removed from the `brews:`
-  section, so goreleaser can now publish the formula to
-  `cyberark/homebrew-tools` (CNJR-15668).
+  (`examples/homebrew/secretless.yml.example` and `.conjurrc.example`). The
+  Homebrew formula in `cyberark/homebrew-tools` installs them to
+  `share/secretless/` and provides the `brew services` launchd service
+  (CNJR-15668).
 
 ### Changed
 - Nothing should go in this section, please add to the latest unreleased version

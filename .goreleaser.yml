@@ -139,7 +139,7 @@ archives:
       - LICENSE
       - README.md
       # Starter configs (in the archive for every platform); the Homebrew
-      # formula installs them to share/secretless
+      # formula in cyberark/homebrew-tools installs them to share/secretless
       - examples/homebrew/secretless.yml.example
       - examples/homebrew/.conjurrc.example
     format_overrides:
@@ -156,53 +156,15 @@ dist: ./dist/goreleaser
 brews:
   - description: Secures your apps by making them Secretless
     homepage: https://secretless.io
-    license: Apache-2.0
     url_template: https://github.com/cyberark/secretless-broker/releases/download/v{{.Env.VERSION}}/secretless-broker_{{.Env.VERSION}}_{{.Os}}_{{.Arch}}.tar.gz
     install: |
       bin.install "secretless-broker"
-      (share/"secretless").install "examples/homebrew/secretless.yml.example"
-      (share/"secretless").install "examples/homebrew/.conjurrc.example"
-    # `brew services start secretless-broker` turns this into a launchd plist.
-    # The config path must be absolute: launchd does not expand "~".
-    service: |
-      name macos: "com.cyberark.secretless-broker"
-      run [opt_bin/"secretless-broker", "-f", "#{Dir.home}/.secretless/secretless.yml"]
-      keep_alive true
-      run_at_load false
-      working_dir var
-      log_path var/"log/secretless-broker.log"
-      error_log_path var/"log/secretless-broker.log"
-    caveats: |
-      Create your configuration file (-n keeps an existing one):
-        mkdir -p ~/.secretless
-        cp -n #{share}/secretless/secretless.yml.example ~/.secretless/secretless.yml
-        # Edit ~/.secretless/secretless.yml to declare your services
-
-      For Conjur-backed services, also configure ~/.conjurrc (see
-      #{share}/secretless/.conjurrc.example) and run:
-        conjur login
-
-      If your .conjurrc is at a non-default path (CONJURRC is set in your
-      shell), propagate it into the service environment, because launchd does
-      not inherit shell variables. Homebrew 6.0.15 or newer reads extra
-      service variables from ~/.homebrew/services/#{name}.env (one KEY=value
-      per line):
-        mkdir -p ~/.homebrew/services
-        echo 'CONJURRC=/your/path/.conjurrc' >> ~/.homebrew/services/#{name}.env
-        brew services restart #{name}
-      Older Homebrew ignores that file. Run `brew update` first, or start the
-      broker from a shell where CONJURRC is set:
-        #{opt_bin}/secretless-broker -f ~/.secretless/secretless.yml
-
-      To start Secretless Broker:
-        brew services start #{name}
-
-      Logs: #{var}/log/secretless-broker.log
     test: |
-      system bin/"secretless-broker", "-version"
+      system "#{bin}/secretless-broker", "-version"
     repository:
       owner: cyberark
       name: homebrew-tools
+    skip_upload: true
 
 nfpms:
   - bindir: /usr/bin

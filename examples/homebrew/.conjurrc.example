@@ -1,7 +1,9 @@
 # .conjurrc - Conjur connection settings for Secretless Broker
 #
-# Only needed for Conjur-backed services. Copy to ~/.conjurrc and edit, then run
-# `conjur login` so Secretless can read your session.
+# Only needed for Conjur-backed services. If you use the Conjur CLI, create
+# ~/.conjurrc with `conjur init` instead of copying this file, then run
+# `conjur login` so Secretless can read your session. This file shows the
+# settings Secretless reads, for when you write ~/.conjurrc by hand.
 #
 # Secretless looks for this file at $CONJURRC, otherwise at ~/.conjurrc. A
 # launchd service (brew services) does not inherit your shell environment, so if

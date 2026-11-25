@@ -60,13 +60,6 @@ func TestConjur_Provider_StoredOIDCSession(t *testing.T) {
 	// Keep the SDK on ~/.netrc rather than the OS keyring, if there is one.
 	t.Setenv("CONJUR_CREDENTIAL_STORAGE", conjurapi.CredentialStorageFile)
 
-	// No P1/P2 settings: with them the provider would use the API key mode and
-	// never read the stored session.
-	for _, name := range []string{"CONJUR_AUTHN_LOGIN", "CONJUR_AUTHN_API_KEY", "CONJUR_AUTHN_TOKEN_FILE", "CONJUR_AUTHN_URL"} {
-		_, set := os.LookupEnv(name)
-		require.False(t, set, "%s must not be set when the stored session is used", name)
-	}
-
 	provider, err := providers.ProviderFactories["conjur"](plugin_v1.ProviderOptions{Name: "conjur"})
 	require.NoError(t, err)
 

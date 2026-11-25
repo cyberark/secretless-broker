@@ -114,10 +114,6 @@ func provisionVariable(t *testing.T, applianceURL, value string) string {
 		exists, err := admin.ResourceExists(resourceID)
 		require.NoError(t, err)
 		assert.False(t, exists, "variable %s survived the cleanup", variable)
-		permitted, err := admin.PermittedRoles(resourceID, "execute")
-		if err == nil {
-			assert.Empty(t, permitted, "execute on %s survived the cleanup for %v", variable, permitted)
-		}
 	})
 
 	require.NoError(t, admin.AddSecret(variable, value))

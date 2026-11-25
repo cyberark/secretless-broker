@@ -1,4 +1,4 @@
-FROM google/cloud-sdk:566.0.0-alpine
+FROM google/cloud-sdk:594.0.1-alpine
 
 RUN mkdir -p /src
 WORKDIR /src

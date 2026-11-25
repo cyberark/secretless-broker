@@ -16,7 +16,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -25,9 +24,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/cyberark/conjur-api-go/conjurapi"
-	"github.com/cyberark/conjur-api-go/conjurapi/authn"
 
 	internallog "github.com/cyberark/secretless-broker/internal/log"
 	"github.com/cyberark/secretless-broker/internal/plugin/v1/eventnotifier"
@@ -76,27 +72,17 @@ func captureLogs(t *testing.T) *syncBuffer {
 	return buf
 }
 
-// setVariable sets the value of variableID in Conjur, as admin.
-func setVariable(t *testing.T, applianceURL, variableID, value string) {
-	t.Helper()
-
-	adminKey := os.Getenv("ADMIN_API_KEY")
-	require.NotEmpty(t, adminKey, "ADMIN_API_KEY must be set; run ./start")
-	client, err := conjurapi.NewClientFromKey(
-		sdkConfig(applianceURL),
-		authn.LoginPair{Login: "admin", APIKey: adminKey},
-	)
-	require.NoError(t, err)
-	require.NoError(t, client.AddSecret(variableID, value))
-}
-
 // TestIT12_LogScrub tests that the value of a credential that was fetched
 // successfully appears nowhere in the log output: the provider's WARN, a failed
 // fetch, and the broker's DEBUG, INFO and ERROR output, the last from a request
 // whose upstream is down.
 func TestIT12_LogScrub(t *testing.T) {
 	applianceURL := conjurApplianceURL(t)
-	setVariable(t, applianceURL, grantedVariable, logSecret)
+	admin := adminClient(t, applianceURL)
+	// Leave the variable as the other tests expect to find it, whatever order
+	// they run in.
+	t.Cleanup(func() { assert.NoError(t, admin.AddSecret(grantedVariable, secret)) })
+	require.NoError(t, admin.AddSecret(grantedVariable, logSecret))
 	useHostIdentity(t, applianceURL)
 	logs := captureLogs(t)
 

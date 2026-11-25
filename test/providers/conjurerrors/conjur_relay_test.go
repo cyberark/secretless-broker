@@ -38,9 +38,10 @@ import (
 	"github.com/cyberark/secretless-broker/pkg/secretless/plugin/sharedobj"
 )
 
-// logSecret has characters that change under URL and base64 encoding, so each
-// encoded form of it is distinct from the value itself.
-const logSecret = "it12-Sup3r/S3cret+value=="
+// logSecret has characters that each encoding the test scans for changes
+// differently (space, quote, "&", "<", ">", "/" and "+"), so every form of it
+// is distinct. TestIT12_LogScrub checks that they are.
+const logSecret = `it12 a/b+c&d<e>"f`
 
 // syncBuffer is a bytes.Buffer that is safe to write from the broker's
 // goroutines while the test reads it.
@@ -152,6 +153,12 @@ func TestIT12_LogScrub(t *testing.T) {
 		"JSON-escaped":   jsonEscaped(t, logSecret),
 		"%q-quoted":      fmt.Sprintf("%q", logSecret),
 		"without padded": strings.TrimRight(base64.StdEncoding.EncodeToString([]byte(logSecret)), "="),
+	}
+	seen := map[string]string{}
+	for name, form := range forms {
+		other, dup := seen[form]
+		require.False(t, dup, "the %s and %s forms are identical, so one scan is redundant", name, other)
+		seen[form] = name
 	}
 	for name, form := range forms {
 		assert.Equal(t, 0, strings.Count(output, form), "the %s form of the credential is in the logs", name)

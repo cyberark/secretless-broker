@@ -278,6 +278,7 @@ type blockableProxy struct {
 	listener net.Listener
 	target   string
 	mu       sync.Mutex
+	blocked  bool
 	conns    []net.Conn
 }
 
@@ -315,6 +316,14 @@ func (p *blockableProxy) serve() {
 			continue
 		}
 		p.mu.Lock()
+		if p.blocked {
+			// Block() ran after Accept returned: don't let this
+			// connection outlive it.
+			p.mu.Unlock()
+			_ = client.Close()
+			_ = upstream.Close()
+			return
+		}
 		p.conns = append(p.conns, client, upstream)
 		p.mu.Unlock()
 		go func() { _, _ = io.Copy(upstream, client); _ = upstream.Close() }()
@@ -328,6 +337,7 @@ func (p *blockableProxy) Block() {
 	_ = p.listener.Close()
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.blocked = true
 	for _, c := range p.conns {
 		_ = c.Close()
 	}

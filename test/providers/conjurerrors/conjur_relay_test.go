@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -112,8 +113,6 @@ func TestIT12_LogScrub(t *testing.T) {
 	// The broker's own logger, at the most verbose level, with a request
 	// served in full.
 	brokerLogger := internallog.NewWithOptions(logs, "", true)
-	brokerLogger.Debugf("debug check")
-	brokerLogger.Infof("info check")
 	port := startRelayBroker(t, brokerLogger)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("ok"))
@@ -133,8 +132,15 @@ func TestIT12_LogScrub(t *testing.T) {
 	output := logs.String()
 	require.Contains(t, output, "WARN: Conjur provider found conflicting authentication settings",
 		"the scan is only meaningful if the WARN was logged")
-	for _, level := range []string{"[DEBUG]", "[INFO]", "[ERROR]"} {
-		require.Contains(t, output, level, "no %s output was captured", level)
+	// Lines only the broker writes, so the test's own logging can't satisfy
+	// these.
+	for _, line := range []struct{ level, message string }{
+		{"[INFO]", "Starting service"},
+		{"[DEBUG]", "Got request"},
+		{"[ERROR]", "Upstream request failed"},
+	} {
+		require.Regexp(t, regexp.QuoteMeta(line.level)+`.*`+regexp.QuoteMeta(line.message), output,
+			"the broker's %s output %q was not captured", line.level, line.message)
 	}
 
 	forms := map[string]string{

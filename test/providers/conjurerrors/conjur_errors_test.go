@@ -247,9 +247,8 @@ func authenticate(t *testing.T, applianceURL, login, apiKey string) []byte {
 	return token
 }
 
-// addSecrets gives both variables a value, so that the host is denied the
-// value of deniedVariable by policy rather than because it has none.
-func addSecrets(t *testing.T, applianceURL string) {
+// adminClient is a Conjur client logged in as admin.
+func adminClient(t *testing.T, applianceURL string) *conjurapi.Client {
 	t.Helper()
 
 	adminAPIKey := os.Getenv("ADMIN_API_KEY")
@@ -259,6 +258,15 @@ func addSecrets(t *testing.T, applianceURL string) {
 		authn.LoginPair{Login: "admin", APIKey: adminAPIKey},
 	)
 	require.NoError(t, err)
+	return client
+}
+
+// addSecrets gives both variables a value, so that the host is denied the
+// value of deniedVariable by policy rather than because it has none.
+func addSecrets(t *testing.T, applianceURL string) {
+	t.Helper()
+
+	client := adminClient(t, applianceURL)
 	for _, variableID := range []string{grantedVariable, deniedVariable} {
 		require.NoError(t, client.AddSecret(variableID, secret))
 	}

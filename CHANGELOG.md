@@ -32,6 +32,13 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
   CVE-2026-78660, CVE-2026-78669, CVE-2026-78663, CVE-2026-97032 (HTTP/2 server
   memory exhaustion, malformed framing, flow control, and HPACK encoder race).
 
+### Added
+- The release archives (all platforms) now include starter configuration templates
+  (`examples/homebrew/secretless.yml.example` and `.conjurrc.example`). The
+  Homebrew formula in `cyberark/homebrew-tools` installs them to
+  `share/secretless/` and provides the `brew services` launchd service
+  (CNJR-15668).
+
 ### Changed
 - Nothing should go in this section, please add to the latest unreleased version
   (and update the corresponding date), or add a new version.

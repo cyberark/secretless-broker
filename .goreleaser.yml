@@ -138,6 +138,10 @@ archives:
       - NOTICES.txt
       - LICENSE
       - README.md
+      # Starter configs (in the archive for every platform); the Homebrew
+      # formula in cyberark/homebrew-tools installs them to share/secretless
+      - examples/homebrew/secretless.yml.example
+      - examples/homebrew/.conjurrc.example
     format_overrides:
       - goos: windows
         format: zip

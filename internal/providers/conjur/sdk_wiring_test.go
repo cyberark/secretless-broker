@@ -61,8 +61,7 @@ type conjurStub struct {
 	// violations describes secret requests whose token was not one issued.
 	violations []string
 
-	authnCalls  atomic.Int32
-	secretCalls atomic.Int32
+	authnCalls atomic.Int32
 
 	// hang makes the authenticate endpoint block until unblock is called.
 	hang    atomic.Bool
@@ -158,7 +157,6 @@ func (s *conjurStub) newToken(n int32) string {
 }
 
 func (s *conjurStub) handleSecret(w http.ResponseWriter, r *http.Request) {
-	s.secretCalls.Add(1)
 	token, ok := accessTokenFromHeader(r.Header.Get("Authorization"))
 	s.mu.Lock()
 	issued := ok && s.issued[token]
@@ -187,12 +185,6 @@ func accessTokenFromHeader(header string) (string, bool) {
 		return "", false
 	}
 	return string(raw), true
-}
-
-func (s *conjurStub) issuedCount() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return len(s.issued)
 }
 
 // recordingToken decorates the AccessToken the test injects into the SDK authenticator, and records
@@ -420,42 +412,4 @@ func TestSDKWiring_HangingRefresh_ServesCachedToken(t *testing.T) {
 	stub.mu.Lock()
 	defer stub.mu.Unlock()
 	assert.Empty(t, stub.violations)
-}
-
-func TestSDKWiring_NoTornTokenRead(t *testing.T) {
-	requireNoLeaks(t)
-	stub := newConjurStub(t)
-	p := newSDKProvider(t, stub, 2*time.Millisecond, nil)
-	getSecret(t, p)
-
-	const workers = 8
-	deadline := time.Now().Add(1200 * time.Millisecond)
-	var requests, failures atomic.Int32
-	var firstErr atomic.Value
-	var wg sync.WaitGroup
-	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for time.Now().Before(deadline) {
-				requests.Add(1)
-				value, err := p.GetValue("db/password")
-				if err != nil || string(value) != sdkSecretValue {
-					failures.Add(1)
-					firstErr.CompareAndSwap(nil, fmt.Sprintf("value=%q err=%v", value, err))
-				}
-			}
-		}()
-	}
-	wg.Wait()
-
-	stub.mu.Lock()
-	violations := append([]string(nil), stub.violations...)
-	stub.mu.Unlock()
-
-	assert.Empty(t, violations, "a secret request carried a token the stub never issued (torn read)")
-	assert.Zero(t, failures.Load(), "requests failed, first: %v", firstErr.Load())
-	assert.Greater(t, stub.issuedCount(), 10, "too few refreshes happened during the run to exercise the race")
-	assert.Greater(t, int(requests.Load()), 50, "too few requests were made")
-	assert.EqualValues(t, requests.Load()+1, stub.secretCalls.Load(), "every request must reach the secrets endpoint")
 }

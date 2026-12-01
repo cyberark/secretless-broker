@@ -1,0 +1,15 @@
+# Snyk (https://snyk.io) policy file
+version: v1.5.0
+ignore:
+  SNYK-GOLANG-GITHUBCOMAWSAWSSDKGOV2SERVICES3-16316411:
+    - '*':
+        reason: >-
+          False positive: the secretless-broker and summon2 binaries are built
+          with github.com/aws/aws-sdk-go-v2/service/s3 v1.97.3, the version in
+          which this issue is fixed. go.mod has required v1.97.3 since May 2026,
+          the CI build downloads v1.97.3, and `go version -m` on the binaries
+          extracted from the image reports v1.97.3. Snyk's container scan
+          reports v1.47.3 for this module, which is not the version in the
+          binaries.
+        expires: 2027-05-31T00:00:00.000Z
+patch: {}

@@ -326,6 +326,7 @@ func UnpackHandshakeV10(packet []byte) (*HandshakeV10, error) {
 	}
 
 	// Get AuthnPluginDataPart2
+	// Take auth_plugin_data_len literally, as libmysqlclient does; 8 means there is no part 2.
 	var numBytes int
 	if serverCapabilities&ClientSecureConnection != 0 {
 		numBytes = int(authPluginDataLength) - 8
@@ -333,16 +334,18 @@ func UnpackHandshakeV10(packet []byte) (*HandshakeV10, error) {
 			numBytes = 13
 		}
 
-		salt2 := make([]byte, numBytes)
-		if _, err := r.Read(salt2); err != nil {
-			return nil, err
-		}
+		if numBytes > 0 {
+			salt2 := make([]byte, numBytes)
+			if _, err := r.Read(salt2); err != nil {
+				return nil, err
+			}
 
-		// the last byte has to be 0, and is not part of the data
-		if salt2[numBytes-1] != 0 {
-			return nil, errors.New("Malformed packet")
+			// the last byte has to be 0, and is not part of the data
+			if salt2[numBytes-1] != 0 {
+				return nil, errors.New("Malformed packet")
+			}
+			salt = append(salt, salt2[:numBytes-1]...)
 		}
-		salt = append(salt, salt2[:numBytes-1]...)
 	}
 
 	var authPlugin string

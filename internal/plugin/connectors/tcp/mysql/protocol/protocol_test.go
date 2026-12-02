@@ -168,6 +168,65 @@ func TestUnpackHandshakeV10(t *testing.T) {
 				ClientPluginAuthLenEncClientData: true, ClientCanHandleExpiredPasswords: true,
 				ClientSessionTrack: true, ClientDeprecateEOF: true},
 		},
+		// authPluginDataLength == 8 (ClientSecureConnection set): part 2 length
+		// is 0, so the salt is only the 8-byte part 1 and the plugin name follows
+		// the reserved bytes. Must not panic.
+		{
+			[]byte{
+				0x3d, 0x00, 0x00, 0x00, 0x0a, 0x35, 0x2e, 0x35, 0x2e, 0x35, 0x36, 0x00, 0x5e, 0x06, 0x00, 0x00,
+				0x48, 0x6a, 0x5b, 0x6a, 0x24, 0x71, 0x30, 0x3a, 0x00, 0xff, 0xf7, 0x08, 0x02, 0x00, 0x0f, 0x80,
+				0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x6d, 0x79, 0x73, 0x71, 0x6c,
+				0x5f, 0x6e, 0x61, 0x74, 0x69, 0x76, 0x65, 0x5f, 0x70, 0x61, 0x73, 0x73, 0x77, 0x6f, 0x72, 0x64,
+				0x00,
+			},
+			false,
+			nil,
+			HandshakeV10{
+				ProtocolVersion:    byte(10),
+				ServerVersion:      "5.5.56",
+				ConnectionID:       uint32(1630),
+				AuthPlugin:         "mysql_native_password",
+				ServerCapabilities: binary.LittleEndian.Uint32([]byte{255, 247, 15, 128}),
+				Salt:               []byte{0x48, 0x6a, 0x5b, 0x6a, 0x24, 0x71, 0x30, 0x3a},
+			},
+			map[uint32]bool{
+				ClientLongPassword: true, ClientFoundRows: true, ClientLongFlag: true,
+				ClientConnectWithDB: true, ClientNoSchema: true, ClientCompress: true, ClientODBC: true,
+				ClientLocalFiles: true, ClientIgnoreSpace: true, ClientProtocol41: true, ClientInteractive: true,
+				ClientSSL: false, ClientIgnoreSIGPIPE: true, ClientTransactions: true, ClientMultiStatements: true,
+				ClientMultiResults: true, ClientPSMultiResults: true, ClientPluginAuth: true, ClientConnectAttrs: false,
+				ClientPluginAuthLenEncClientData: false, ClientCanHandleExpiredPasswords: false,
+				ClientSessionTrack: false, ClientDeprecateEOF: false},
+		},
+		// authPluginDataLength == 9: a 1-byte part 2, which is only the NUL
+		// terminator, so the salt stays the 8-byte part 1.
+		{
+			[]byte{
+				0x3e, 0x00, 0x00, 0x00, 0x0a, 0x35, 0x2e, 0x35, 0x2e, 0x35, 0x36, 0x00, 0x5e, 0x06, 0x00, 0x00,
+				0x48, 0x6a, 0x5b, 0x6a, 0x24, 0x71, 0x30, 0x3a, 0x00, 0xff, 0xf7, 0x08, 0x02, 0x00, 0x0f, 0x80,
+				0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x6d, 0x79, 0x73, 0x71,
+				0x6c, 0x5f, 0x6e, 0x61, 0x74, 0x69, 0x76, 0x65, 0x5f, 0x70, 0x61, 0x73, 0x73, 0x77, 0x6f, 0x72,
+				0x64, 0x00,
+			},
+			false,
+			nil,
+			HandshakeV10{
+				ProtocolVersion:    byte(10),
+				ServerVersion:      "5.5.56",
+				ConnectionID:       uint32(1630),
+				AuthPlugin:         "mysql_native_password",
+				ServerCapabilities: binary.LittleEndian.Uint32([]byte{255, 247, 15, 128}),
+				Salt:               []byte{0x48, 0x6a, 0x5b, 0x6a, 0x24, 0x71, 0x30, 0x3a},
+			},
+			map[uint32]bool{
+				ClientLongPassword: true, ClientFoundRows: true, ClientLongFlag: true,
+				ClientConnectWithDB: true, ClientNoSchema: true, ClientCompress: true, ClientODBC: true,
+				ClientLocalFiles: true, ClientIgnoreSpace: true, ClientProtocol41: true, ClientInteractive: true,
+				ClientSSL: false, ClientIgnoreSIGPIPE: true, ClientTransactions: true, ClientMultiStatements: true,
+				ClientMultiResults: true, ClientPSMultiResults: true, ClientPluginAuth: true, ClientConnectAttrs: false,
+				ClientPluginAuthLenEncClientData: false, ClientCanHandleExpiredPasswords: false,
+				ClientSessionTrack: false, ClientDeprecateEOF: false},
+		},
 	}
 
 	for _, asserted := range testData {

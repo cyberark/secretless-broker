@@ -6,12 +6,19 @@ import (
 	gohttp "net/http"
 	"sort"
 	"strings"
+
+	"github.com/cyberark/secretless-broker/pkg/secretless/log"
 )
 
 const (
 	// redactionToken replaces every match. It has a fixed length so the
 	// length of the credential value is not revealed.
 	redactionToken = "[REDACTED]"
+
+	// shortValueWarnLength is the length below which a credential value is
+	// reported as short. It only decides the WARN: every non-empty value is
+	// redacted whatever its length.
+	shortValueWarnLength = 8
 
 	hexUpper = "0123456789ABCDEF"
 	hexLower = "0123456789abcdef"
@@ -29,6 +36,10 @@ type RedactionResult struct {
 	// ValueHeaders lists, sorted, the names of the headers whose values were
 	// redacted. Those names contain no match, so they are safe to log.
 	ValueHeaders []string
+	// DroppedHeaders is the number of headers removed because their name
+	// contained a match. Their names are never reported: a name that matched
+	// contains credential material.
+	DroppedHeaders int
 }
 
 // headerRedactor redacts credential values from response headers. A
@@ -36,7 +47,42 @@ type RedactionResult struct {
 // be zeroized when the request is done.
 type headerRedactor interface {
 	Redact(h gohttp.Header) RedactionResult
+	// ShortKeys names the credential keys whose values are short. It never
+	// holds a value.
+	ShortKeys() []string
 	Zeroize()
+}
+
+// framingHeaders are never rewritten or dropped: changing them could break
+// message framing.
+var framingHeaders = map[string]struct{}{
+	"Content-Length":    {},
+	"Transfer-Encoding": {},
+	"Content-Encoding":  {},
+	"Trailer":           {},
+	"Connection":        {},
+}
+
+// noopRedactor is used when redaction is disabled. It holds no
+// secret-derived buffers.
+type noopRedactor struct{}
+
+func (noopRedactor) Redact(gohttp.Header) RedactionResult { return RedactionResult{} }
+func (noopRedactor) ShortKeys() []string                  { return nil }
+func (noopRedactor) Zeroize()                             {}
+
+// logRedactions warns that a response was redacted. It logs the service, the
+// names of headers whose values were redacted, and counts. It never logs a
+// value, a fragment, or the name of a dropped header.
+func logRedactions(logger log.Logger, service string, res RedactionResult) {
+	if res.Count == 0 && res.DroppedHeaders == 0 {
+		return
+	}
+	logger.Warnf(
+		"[SECURITY] Redacted injected credential from response headers of "+
+			"service '%s': %d value match(es) in headers %v, %d header(s) dropped",
+		service, res.Count, res.ValueHeaders, res.DroppedHeaders,
+	)
 }
 
 // patternRedactor holds the pattern set for one request.
@@ -44,6 +90,11 @@ type patternRedactor struct {
 	// patterns holds every byte sequence to redact, longest first so that
 	// the longest match wins at any position.
 	patterns [][]byte
+	// namePatterns are lowercase copies of patterns, for matching header
+	// names case-insensitively.
+	namePatterns [][]byte
+
+	shortKeys []string
 }
 
 // newHeaderRedactor builds a redactor whose pattern set is every non-empty
@@ -61,6 +112,9 @@ func newHeaderRedactor(creds map[string][]byte) headerRedactor {
 		if len(creds[k]) == 0 {
 			continue
 		}
+		if len(creds[k]) < shortValueWarnLength {
+			r.shortKeys = append(r.shortKeys, k)
+		}
 		r.add(variants(creds[k]))
 	}
 
@@ -71,8 +125,15 @@ func newHeaderRedactor(creds map[string][]byte) headerRedactor {
 	sort.SliceStable(r.patterns, func(i, j int) bool {
 		return len(r.patterns[i]) > len(r.patterns[j])
 	})
+	for _, p := range r.patterns {
+		r.namePatterns = append(r.namePatterns, bytes.ToLower(p))
+	}
 	return r
 }
+
+// ShortKeys returns the sorted names of the credentials whose values are
+// short. It is safe to log: it holds keys, never values.
+func (r *patternRedactor) ShortKeys() []string { return r.shortKeys }
 
 // addBasicPair adds the base64 forms of "<user>:<pass>". The joined buffer is
 // zeroized before returning.
@@ -111,12 +172,24 @@ func (r *patternRedactor) Zeroize() {
 	for _, p := range r.patterns {
 		zeroBytes(p)
 	}
+	for _, p := range r.namePatterns {
+		zeroBytes(p)
+	}
 }
 
-// Redact replaces matches in header values in place.
+// Redact replaces matches in header values in place and removes any header
+// whose name contains a match. Framing headers are never touched.
 func (r *patternRedactor) Redact(h gohttp.Header) RedactionResult {
 	var res RedactionResult
 	for name, values := range h {
+		if _, framing := framingHeaders[gohttp.CanonicalHeaderKey(name)]; framing {
+			continue
+		}
+		if r.nameMatches(name) {
+			delete(h, name)
+			res.DroppedHeaders++
+			continue
+		}
 		hit := false
 		for i, v := range values {
 			out, n := r.redactString(v)
@@ -133,6 +206,23 @@ func (r *patternRedactor) Redact(h gohttp.Header) RedactionResult {
 	}
 	sort.Strings(res.ValueHeaders)
 	return res
+}
+
+// nameMatches reports whether a header name contains any pattern, ignoring
+// case. It lowercases into a scratch buffer that is zeroized before return,
+// because a matching name holds credential material.
+func (r *patternRedactor) nameMatches(name string) bool {
+	if len(r.namePatterns) == 0 {
+		return false
+	}
+	lower := []byte(strings.ToLower(name))
+	defer zeroBytes(lower)
+	for _, p := range r.namePatterns {
+		if bytes.Contains(lower, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // matchAt returns the length of the longest pattern that starts at s[i], or 0.

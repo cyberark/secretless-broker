@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	gohttp "net/http"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -145,4 +146,127 @@ func TestHeaderRedactor_Zeroize(t *testing.T) {
 			require.Zero(t, c)
 		}
 	}
+}
+
+func TestHeaderRedactor_FramingHeadersAreNeverRewritten(t *testing.T) {
+	r := newTestRedactor(map[string]string{"token": "120"})
+	defer r.Zeroize()
+	h := gohttp.Header{
+		"Content-Length":    {"120"},
+		"Transfer-Encoding": {"chunked120"},
+		"Content-Encoding":  {"gzip120"},
+		"Trailer":           {"X-120"},
+		"Connection":        {"close120"},
+		"X-Other":           {"120"},
+	}
+
+	res := r.Redact(h)
+
+	assert.Equal(t, "120", h.Get("Content-Length"))
+	assert.Equal(t, "chunked120", h.Get("Transfer-Encoding"))
+	assert.Equal(t, "gzip120", h.Get("Content-Encoding"))
+	assert.Equal(t, "X-120", h.Get("Trailer"))
+	assert.Equal(t, "close120", h.Get("Connection"))
+	assert.Equal(t, "[REDACTED]", h.Get("X-Other"))
+	assert.Equal(t, []string{"X-Other"}, res.ValueHeaders)
+}
+
+func TestHeaderRedactor_HeaderNameContainingMatchIsDropped(t *testing.T) {
+	r := newTestRedactor(map[string]string{"token": "dummy-one"})
+	defer r.Zeroize()
+	h := gohttp.Header{
+		"X-Dummy-One-Echo": {"v"},
+		"X-Keep":           {"v"},
+	}
+
+	res := r.Redact(h)
+
+	assert.NotContains(t, h, "X-Dummy-One-Echo")
+	assert.Equal(t, "v", h.Get("X-Keep"))
+	assert.Equal(t, 1, res.DroppedHeaders)
+	assert.Empty(t, res.ValueHeaders)
+}
+
+func TestHeaderRedactor_NameMatchIsCaseInsensitive(t *testing.T) {
+	r := newTestRedactor(map[string]string{"token": "DummyOne"})
+	defer r.Zeroize()
+	h := gohttp.Header{"X-Dummyone": {"v"}}
+
+	res := r.Redact(h)
+
+	assert.Empty(t, h)
+	assert.Equal(t, 1, res.DroppedHeaders)
+}
+
+func TestHeaderRedactor_FramingHeaderNameIsNeverDropped(t *testing.T) {
+	r := newTestRedactor(map[string]string{"token": "length"})
+	defer r.Zeroize()
+	h := gohttp.Header{"Content-Length": {"5"}}
+
+	res := r.Redact(h)
+
+	assert.Equal(t, "5", h.Get("Content-Length"))
+	assert.Zero(t, res.DroppedHeaders)
+}
+
+func TestHeaderRedactor_ShortKeys(t *testing.T) {
+	r := newTestRedactor(map[string]string{
+		"username": "admin", "password": "long-enough-value", "empty": "",
+	})
+	defer r.Zeroize()
+
+	assert.Equal(t, []string{"username"}, r.ShortKeys())
+}
+
+func TestHeaderRedactor_ShortValueIsStillRedacted(t *testing.T) {
+	r := newTestRedactor(map[string]string{"username": "ab"})
+	defer r.Zeroize()
+	h := gohttp.Header{"X-A": {"xaby"}}
+
+	r.Redact(h)
+
+	assert.Equal(t, "x[REDACTED]y", h.Get("X-A"))
+}
+
+func TestHeaderRedactor_ZeroizeClearsNamePatterns(t *testing.T) {
+	r := newTestRedactor(map[string]string{"token": "dummy-one"})
+	pr := r.(*patternRedactor)
+	require.NotEmpty(t, pr.namePatterns)
+	buffers := append([][]byte(nil), pr.namePatterns...)
+
+	r.Zeroize()
+
+	for _, b := range buffers {
+		for _, c := range b {
+			require.Zero(t, c)
+		}
+	}
+}
+
+func TestNoopRedactor_ChangesNothing(t *testing.T) {
+	var r headerRedactor = noopRedactor{}
+	h := gohttp.Header{"X-A": {"dummy-one"}}
+
+	res := r.Redact(h)
+
+	assert.Equal(t, "dummy-one", h.Get("X-A"))
+	assert.Equal(t, RedactionResult{}, res)
+	assert.Nil(t, r.ShortKeys())
+	r.Zeroize()
+}
+
+func TestLogRedactions(t *testing.T) {
+	logger, buf := newLogCapture()
+
+	logRedactions(logger, "svc-a", RedactionResult{
+		Count: 3, ValueHeaders: []string{"X-A", "Location"}, DroppedHeaders: 2,
+	})
+	logRedactions(logger, "svc-a", RedactionResult{})
+
+	out := buf.String()
+	assert.Contains(t, out, "svc-a")
+	assert.Contains(t, out, "X-A")
+	assert.Contains(t, out, "Location")
+	assert.Contains(t, out, "[WARN]")
+	assert.Equal(t, 1, strings.Count(out, "[WARN]"), "no log when nothing was redacted")
 }

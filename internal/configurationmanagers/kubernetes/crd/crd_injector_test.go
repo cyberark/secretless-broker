@@ -53,3 +53,16 @@ func Test_createCRD_OtherError(t *testing.T) {
 	assert.Error(err)
 	assert.Contains(err.Error(), "Could not create Secretless CRD")
 }
+
+func Test_secretlessCRD_SchemaDeclaresRedactResponseHeaders(t *testing.T) {
+	versions := secretlessCRD.Spec.Versions
+	if !assert.NotEmpty(t, versions) {
+		return
+	}
+	spec := versions[0].Schema.OpenAPIV3Schema.Properties["spec"]
+	handlers := spec.Properties["handlers"].Items.Schema
+
+	prop, ok := handlers.Properties["redactResponseHeaders"]
+	assert.True(t, ok, "CRD handler schema must declare redactResponseHeaders")
+	assert.Equal(t, "boolean", prop.Type)
+}

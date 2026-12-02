@@ -164,6 +164,11 @@ func (in *Handler) DeepCopyInto(out *Handler) {
 		*out = new(bool)
 		**out = **in
 	}
+	if in.RedactResponseHeaders != nil {
+		in, out := &in.RedactResponseHeaders, &out.RedactResponseHeaders
+		*out = new(bool)
+		**out = **in
+	}
 	return
 }
 

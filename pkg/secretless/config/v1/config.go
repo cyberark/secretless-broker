@@ -50,6 +50,10 @@ type Handler struct {
 	// ForceSSL, when set, is passed through to the HTTP connector so
 	// v1/CRD deployments can opt out of TLS enforcement
 	ForceSSL *bool `yaml:"forceSSL"`
+	// RedactResponseHeaders, when set to false, opts the HTTP connector out of
+	// redacting injected credential values from response headers. It is a
+	// *bool so an unset value (nil) keeps the secure default of redacting
+	RedactResponseHeaders *bool `yaml:"redactResponseHeaders"`
 }
 
 // Config is the main configuration structure for Secretless.

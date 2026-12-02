@@ -55,6 +55,11 @@ type Handler struct {
 	// connectors (forceSSL: false). It is a *bool so an unset value (nil) can be
 	// distinguished from an explicit false
 	ForceSSL *bool `json:"forceSSL,omitempty" yaml:"forceSSL,omitempty"`
+	// RedactResponseHeaders lets CRD deployments opt out of redacting injected
+	// credential values from response headers (redactResponseHeaders: false).
+	// It is a *bool so an unset value (nil) can be distinguished from an
+	// explicit false
+	RedactResponseHeaders *bool `json:"redactResponseHeaders,omitempty" yaml:"redactResponseHeaders,omitempty"`
 }
 
 // ConfigurationSpec is the main configuration structure for Secretless.

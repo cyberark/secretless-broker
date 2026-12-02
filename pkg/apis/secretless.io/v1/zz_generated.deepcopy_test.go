@@ -99,13 +99,15 @@ func TestConfigurationListDeepCopy(t *testing.T) {
 
 func TestHandlerListenerVariableDeepCopy(t *testing.T) {
 	forceSSL := false
+	redactHeaders := false
 	h := &Handler{
 		TypeMeta: metav1.TypeMeta{Kind: "Handler"},
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "h1",
 		},
-		Match:    []string{"a", "b"},
-		ForceSSL: &forceSSL,
+		Match:                 []string{"a", "b"},
+		ForceSSL:              &forceSSL,
+		RedactResponseHeaders: &redactHeaders,
 		Credentials: []Variable{
 			{
 				TypeMeta: metav1.TypeMeta{Kind: "Variable"},
@@ -130,6 +132,15 @@ func TestHandlerListenerVariableDeepCopy(t *testing.T) {
 	*h.ForceSSL = true
 	if *hCpy.ForceSSL != false {
 		t.Fatalf("Handler DeepCopy ForceSSL is not deep")
+	}
+
+	// RedactResponseHeaders must be deep-copied too.
+	if hCpy.RedactResponseHeaders == h.RedactResponseHeaders {
+		t.Fatalf("Handler DeepCopy shares RedactResponseHeaders pointer with original")
+	}
+	*h.RedactResponseHeaders = true
+	if *hCpy.RedactResponseHeaders != false {
+		t.Fatalf("Handler DeepCopy RedactResponseHeaders is not deep")
 	}
 
 	l := &Listener{

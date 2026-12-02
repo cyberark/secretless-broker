@@ -36,7 +36,8 @@ if (params.MODE == "PROMOTE") {
         image: "registry.tld/secretless-broker:${sourceVersion}",
         buildMode: params.MODE,
         branch: env.BRANCH_NAME,
-        arch: 'linux/amd64')
+        arch: 'linux/amd64',
+        snykPolicyFile: '.snyk')
     }
 
     // scans["Scan Quickstart Docker image"] = {
@@ -52,7 +53,8 @@ if (params.MODE == "PROMOTE") {
         image: "registry.tld/secretless-broker-redhat:${sourceVersion}",
         buildMode: params.MODE,
         branch: env.BRANCH_NAME,
-        arch: 'linux/amd64')
+        arch: 'linux/amd64',
+        snykPolicyFile: '.snyk')
     }
 
     parallel scans
@@ -256,7 +258,8 @@ pipeline {
                   image: "registry.tld/secretless-broker:${VERSION}",
                   buildMode: params.MODE,
                   branch: env.BRANCH_NAME,
-                  arch: 'linux/amd64')
+                  arch: 'linux/amd64',
+                  snykPolicyFile: '.snyk')
               }
             }
           }
@@ -286,7 +289,8 @@ pipeline {
                   image: "registry.tld/secretless-broker-redhat:${VERSION}",
                   buildMode: params.MODE,
                   branch: env.BRANCH_NAME,
-                  arch: 'linux/amd64')
+                  arch: 'linux/amd64',
+                  snykPolicyFile: '.snyk')
               }
             }
           }

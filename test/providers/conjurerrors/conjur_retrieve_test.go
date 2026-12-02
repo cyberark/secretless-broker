@@ -6,22 +6,16 @@
 package main
 
 import (
-	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
-	"io"
-	"log"
-	"os"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/cyberark/conjur-api-go/conjurapi"
-	"github.com/cyberark/conjur-api-go/conjurapi/authn"
 
 	providererrors "github.com/cyberark/secretless-broker/internal/providers/errors"
 )
@@ -118,51 +112,6 @@ func provisionVariable(t *testing.T, applianceURL, value string) string {
 
 	require.NoError(t, admin.AddSecret(variable, value))
 	return variable
-}
-
-func adminClient(t *testing.T, applianceURL string) *conjurapi.Client {
-	t.Helper()
-
-	adminAPIKey := os.Getenv("ADMIN_API_KEY")
-	require.NotEmpty(t, adminAPIKey, "ADMIN_API_KEY must be set; run ./start")
-	client, err := conjurapi.NewClientFromKey(
-		sdkConfig(applianceURL),
-		authn.LoginPair{Login: "admin", APIKey: adminAPIKey},
-	)
-	require.NoError(t, err)
-	return client
-}
-
-// syncBuffer is a bytes.Buffer that is safe for the provider to log to from
-// any goroutine while the test reads it.
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
-// captureLogs sends everything the standard logger prints to the returned
-// buffer, until the test ends. The provider logs through the standard logger,
-// at every level, so this sees all of it.
-func captureLogs(t *testing.T) *syncBuffer {
-	t.Helper()
-
-	logs := &syncBuffer{}
-	previous := log.Writer()
-	log.SetOutput(io.MultiWriter(logs, previous))
-	t.Cleanup(func() { log.SetOutput(previous) })
-	return logs
 }
 
 func randomHex(t *testing.T, bytes int) string {

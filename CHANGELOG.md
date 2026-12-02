@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 ## [Unreleased]
 
 ### Security
+- The http connector now redacts injected credential values from **response
+  headers**, so a backend that reflects a credential (raw, base64, URL-safe
+  base64 or percent-encoded) cannot deliver it to the client. Matches are
+  replaced with `[REDACTED]` and a header whose name contains a match is
+  dropped. Response bodies are not inspected and are passed through unchanged
+  (threat T4 is partially mitigated). On by default; set
+  `redactResponseHeaders: false` to disable it, in v2, v1 and CRD configs.
 - **Breaking:** The Conjur provider now rejects an Appliance or K8s Authentication
   URL that does not use HTTPS (CNJR-15664). The scheme is read from the URL as
   written and compared case-insensitively, so a URL such as `HTTP://host` cannot

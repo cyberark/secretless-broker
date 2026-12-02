@@ -298,6 +298,50 @@ opt-out (`forceSSL: false`) as v2 file configs.
 CRD (`kind: Configuration`) resources, so those deployments have the same
 opt-out (`forceSSL: false`) as v2 file configs.
 
+### `redactResponseHeaders` (defaults to `true`)
+
+A backend, or an intermediary such as a proxy or load balancer, can reflect an
+injected credential value back in its response. With `redactResponseHeaders`
+enabled, Secretless removes the credential from the **response headers** before
+they reach the client, so the AI tool and its LLM provider never see it.
+
+- Every match of a credential value is replaced with `[REDACTED]` in every
+  value of every header, including `Set-Cookie` and `Location`. A match is the
+  raw value, its standard or URL-safe base64, or its percent-encoding. For
+  Basic authentication the base64 form of the `username:password` pair is
+  matched too. Overlapping matches are replaced by a single `[REDACTED]`.
+- A header whose *name* contains a match is dropped.
+- `Content-Length`, `Transfer-Encoding`, `Content-Encoding`, `Trailer` and
+  `Connection` are never rewritten or dropped, so message framing cannot break.
+- Only headers are redacted. A credential reflected in the response body is
+  delivered unredacted. Trailers are not forwarded to the client.
+- Secretless logs a `WARN` for each redacted response, naming the service, the
+  headers whose values were redacted and a count. It never logs a value, a
+  fragment of one, or the name of a dropped header.
+- A credential value shorter than eight bytes is still redacted, but is likely
+  to match ordinary header text, so Secretless warns once per service and
+  credential key.
+
+```yaml
+config:
+  redactResponseHeaders: false   # opt out; logs a [SECURITY] startup warning
+```
+
+`redactResponseHeaders` is also supported on HTTP handlers in v1 file configs
+and Kubernetes CRD resources. A value that is not a boolean is a configuration
+error.
+
+> **Residual risk: response bodies are not inspected.** A credential value
+> reflected in a response *body* reaches the client unredacted. Bodies, and
+> headers such as `Content-Length`, `Content-Encoding` and `Range`, pass through
+> exactly as without redaction. Treat threat T4 as partially mitigated. See
+> `adr/0001-redact-response-headers-only.md`.
+
+> **Note:** anyone who can edit the Secretless configuration can set
+> `redactResponseHeaders: false`. Until configuration integrity controls land,
+> this is a switch for the operator and not a defense against a same-user
+> attacker.
+
 ### Limitations
 
 Some HTTP APIs require more involved authentication.  For example, they might

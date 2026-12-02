@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 - Nothing should go in this section, please add to the latest unreleased version
   (and update the corresponding date), or add a new version.
 
+## [2.0.1] - 2026-12-02
+
+### Fixed
+- The MySQL connector no longer panics and crashes the broker when a backend
+  sends an initial handshake whose auth plugin data length is 8.
+  [cyberark/secretless-broker#1517](https://github.com/cyberark/secretless-broker/issues/1517)
+
 ## [2.0.0] - 2026-07-15
 
 ### Added

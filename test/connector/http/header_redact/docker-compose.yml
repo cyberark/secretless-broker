@@ -1,0 +1,24 @@
+services:
+  secretless:
+    image: secretless-broker-coverage
+    entrypoint: "/usr/local/bin/secretless-broker -test.v -test.run ^TestCoverage$$ -test.coverprofile=/test-coverage/cover.out"
+    environment:
+      SB_RUN_COVERAGE: "true"
+      SB_DEBUG_ENABLED: "true"
+    volumes:
+      - ./secretless.yml:/secretless.yml
+      - ../../../..:/secretless
+      - ./test-coverage:/test-coverage
+
+  test:
+    image: secretless-dev
+    entrypoint: sleep infinity
+    volumes:
+      - ../../../..:/secretless
+    depends_on:
+      - secretless
+
+  dev:
+    image: secretless-dev
+    volumes:
+      - ../../../..:/secretless

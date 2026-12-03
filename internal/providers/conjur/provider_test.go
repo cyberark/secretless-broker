@@ -1791,6 +1791,35 @@ func newEnvironmentModeProvider(t *testing.T, client *mockConjurClient) (*Provid
 	return provider, factory
 }
 
+// The provider holds no credentials in the environment mode, makes no login or
+// refresh of its own, and reuses one client, so authentication is left to the
+// SDK.
+func TestProvider_EnvironmentMode_LeavesAuthenticationToTheSDK(t *testing.T) {
+	client := &mockConjurClient{}
+	provider, factory := newEnvironmentModeProvider(t, client)
+
+	value, err := provider.GetValue("db/password")
+
+	require.NoError(t, err)
+	assert.Equal(t, []byte("s3cr3t"), value)
+	// These are what the default ClientFactory would pass to the SDK as the
+	// login and API key.
+	assert.Empty(t, provider.Username)
+	assert.Empty(t, provider.APIKey)
+
+	// A second request is served by the client of the first.
+	_, err = provider.GetValue("db/password")
+
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), factory.calls.Load(), "the client must be built once and reused")
+
+	client.mu.Lock()
+	loginPairs, refreshCalls := client.loginPairs, client.refreshCalls
+	client.mu.Unlock()
+	assert.Empty(t, loginPairs, "the provider must not log in; the SDK does")
+	assert.Zero(t, refreshCalls, "the provider must not refresh the token; the SDK does")
+}
+
 // RetrieveSecret reports a failed refresh of an expired stored OIDC session as a
 // 400, which can't be told from a bad request by its status. The refresh is
 // attempted again after a 400, and when Conjur rejects that too, the 400 was

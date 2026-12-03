@@ -43,7 +43,10 @@ type Subservice struct {
 	// to attacker-controlled hosts.
 	UpstreamURL *url.URL
 	// DisableResponseHeaderRedaction turns off redaction of injected
-	// credential values from response headers. The zero value leaves it on.
+	// credential values from response headers. The flag is deliberately
+	// inverted: the zero value leaves redaction on, so a Subservice built
+	// without this field fails safe. The user-facing setting,
+	// redactResponseHeaders, is positive and defaults to true.
 	DisableResponseHeaderRedaction bool
 }
 

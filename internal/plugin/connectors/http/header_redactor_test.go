@@ -119,6 +119,29 @@ func TestHeaderRedactor_BasicPair(t *testing.T) {
 	assert.Equal(t, "Basic [REDACTED]", h.Get("X-A"))
 }
 
+func TestHeaderRedactor_RawPairIsCoveredByPerValuePatterns(t *testing.T) {
+	r := newTestRedactor(map[string]string{"username": "dummyuser", "password": "dummypass"})
+	defer r.Zeroize()
+	h := gohttp.Header{"X-A": {"dummyuser:dummypass"}, "X-B": {"dummyuser%3Adummypass"}}
+
+	r.Redact(h)
+
+	assert.Equal(t, "[REDACTED]:[REDACTED]", h.Get("X-A"))
+	assert.Equal(t, "[REDACTED]%3A[REDACTED]", h.Get("X-B"))
+}
+
+func TestHeaderRedactor_OverlappingMatchesMergeIntoOneRegion(t *testing.T) {
+	r := newTestRedactor(map[string]string{"a": "dummy-one", "b": "one-dummy"})
+	defer r.Zeroize()
+	// "dummy-one" and "one-dummy" overlap on "one"; no fragment may survive.
+	h := gohttp.Header{"X-A": {"dummy-one-dummy"}}
+
+	res := r.Redact(h)
+
+	assert.Equal(t, "[REDACTED]", h.Get("X-A"))
+	assert.Equal(t, 1, res.Count)
+}
+
 func TestHeaderRedactor_NoPairForOtherKeys(t *testing.T) {
 	r := newTestRedactor(map[string]string{"a": "dummyaa", "b": "dummybbb"})
 	defer r.Zeroize()
@@ -137,7 +160,9 @@ func TestHeaderRedactor_Zeroize(t *testing.T) {
 	require.NotEmpty(t, pr.patterns)
 	// Keep references to the backing arrays to inspect them after Zeroize.
 	var buffers [][]byte
-	buffers = append(buffers, pr.patterns...)
+	for _, p := range pr.patterns {
+		buffers = append(buffers, p.raw, p.lower)
+	}
 
 	r.Zeroize()
 
@@ -231,8 +256,11 @@ func TestHeaderRedactor_ShortValueIsStillRedacted(t *testing.T) {
 func TestHeaderRedactor_ZeroizeClearsNamePatterns(t *testing.T) {
 	r := newTestRedactor(map[string]string{"token": "dummy-one"})
 	pr := r.(*patternRedactor)
-	require.NotEmpty(t, pr.namePatterns)
-	buffers := append([][]byte(nil), pr.namePatterns...)
+	require.NotEmpty(t, pr.patterns)
+	var buffers [][]byte
+	for _, p := range pr.patterns {
+		buffers = append(buffers, p.lower)
+	}
 
 	r.Zeroize()
 

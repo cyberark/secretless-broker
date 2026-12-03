@@ -89,12 +89,23 @@ func logRedactions(logger log.Logger, service string, res RedactionResult) {
 type patternRedactor struct {
 	// patterns holds every byte sequence to redact, longest first so that
 	// the longest match wins at any position.
-	patterns [][]byte
-	// namePatterns are lowercase copies of patterns, for matching header
-	// names case-insensitively.
-	namePatterns [][]byte
+	patterns []pattern
 
 	shortKeys []string
+}
+
+// pattern is one byte sequence to redact. Keeping the raw and lowercase forms
+// together means they cannot fall out of step, and Zeroize clears both.
+type pattern struct {
+	raw []byte
+	// lower is a lowercase copy of raw, for matching header names
+	// case-insensitively.
+	lower []byte
+}
+
+func (p pattern) zeroize() {
+	zeroBytes(p.raw)
+	zeroBytes(p.lower)
 }
 
 // newHeaderRedactor builds a redactor whose pattern set is every non-empty
@@ -123,10 +134,10 @@ func newHeaderRedactor(creds map[string][]byte) headerRedactor {
 	r.addBasicPair(creds[basicAuthUserKey], creds[basicAuthPassKey])
 
 	sort.SliceStable(r.patterns, func(i, j int) bool {
-		return len(r.patterns[i]) > len(r.patterns[j])
+		return len(r.patterns[i].raw) > len(r.patterns[j].raw)
 	})
-	for _, p := range r.patterns {
-		r.namePatterns = append(r.namePatterns, bytes.ToLower(p))
+	for i := range r.patterns {
+		r.patterns[i].lower = bytes.ToLower(r.patterns[i].raw)
 	}
 	return r
 }
@@ -154,7 +165,7 @@ func (r *patternRedactor) add(vs [][]byte) {
 	for _, v := range vs {
 		duplicate := len(v) == 0
 		for _, p := range r.patterns {
-			if bytes.Equal(p, v) {
+			if bytes.Equal(p.raw, v) {
 				duplicate = true
 				break
 			}
@@ -163,17 +174,14 @@ func (r *patternRedactor) add(vs [][]byte) {
 			zeroBytes(v)
 			continue
 		}
-		r.patterns = append(r.patterns, v)
+		r.patterns = append(r.patterns, pattern{raw: v})
 	}
 }
 
 // Zeroize overwrites every pattern so credential material does not linger.
 func (r *patternRedactor) Zeroize() {
 	for _, p := range r.patterns {
-		zeroBytes(p)
-	}
-	for _, p := range r.namePatterns {
-		zeroBytes(p)
+		p.zeroize()
 	}
 }
 
@@ -212,13 +220,13 @@ func (r *patternRedactor) Redact(h gohttp.Header) RedactionResult {
 // case. It lowercases into a scratch buffer that is zeroized before return,
 // because a matching name holds credential material.
 func (r *patternRedactor) nameMatches(name string) bool {
-	if len(r.namePatterns) == 0 {
+	if len(r.patterns) == 0 {
 		return false
 	}
 	lower := []byte(strings.ToLower(name))
 	defer zeroBytes(lower)
-	for _, p := range r.namePatterns {
-		if bytes.Contains(lower, p) {
+	for _, p := range r.patterns {
+		if bytes.Contains(lower, p.lower) {
 			return true
 		}
 	}
@@ -228,8 +236,8 @@ func (r *patternRedactor) nameMatches(name string) bool {
 // matchAt returns the length of the longest pattern that starts at s[i], or 0.
 func (r *patternRedactor) matchAt(s string, i int) int {
 	for _, p := range r.patterns {
-		if len(p) <= len(s)-i && hasBytesAt(s, i, p) {
-			return len(p)
+		if len(p.raw) <= len(s)-i && hasBytesAt(s, i, p.raw) {
+			return len(p.raw)
 		}
 	}
 	return 0

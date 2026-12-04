@@ -307,7 +307,8 @@ they reach the client, so the AI tool and its LLM provider never see it.
 
 - Every match of a credential value is replaced with `[REDACTED]` in every
   value of every header, including `Set-Cookie` and `Location`. A match is the
-  raw value, its standard or URL-safe base64, or its percent-encoding. For
+  raw value, its standard or URL-safe base64 (padded or unpadded), or its
+  percent-encoding. For
   Basic authentication the base64 form of the `username:password` pair is
   matched too. Overlapping matches are replaced by a single `[REDACTED]`.
 - A header whose *name* contains a match is dropped.

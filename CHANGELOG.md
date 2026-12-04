@@ -9,7 +9,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 ### Security
 - The http connector now redacts injected credential values from **response
   headers**, so a backend that reflects a credential (raw, base64, URL-safe
-  base64 or percent-encoded) cannot deliver it to the client. Matches are
+  base64, either padded or unpadded, or percent-encoded) cannot deliver it to
+  the client. Matches are
   replaced with `[REDACTED]` and a header whose name contains a match is
   dropped. Response bodies are not inspected and are passed through unchanged
   (threat T4 is partially mitigated). On by default; set

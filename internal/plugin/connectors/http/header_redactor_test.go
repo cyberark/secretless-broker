@@ -20,13 +20,18 @@ func newTestRedactor(creds map[string]string) headerRedactor {
 }
 
 func TestHeaderRedactor_Variants(t *testing.T) {
+	// The credential length must not be a multiple of 3, or the padded and
+	// unpadded base64 forms are identical and the unpadded cases prove nothing.
 	cred := dummyCredential
+	require.NotZero(t, len(cred)%3)
 	forms := map[string]string{
-		"raw":             cred,
-		"std base64":      base64.StdEncoding.EncodeToString([]byte(cred)),
-		"url-safe base64": base64.URLEncoding.EncodeToString([]byte(cred)),
-		"percent upper":   url.QueryEscape(cred),
-		"percent %20":     url.PathEscape(cred),
+		"raw":                      cred,
+		"std base64":               base64.StdEncoding.EncodeToString([]byte(cred)),
+		"url-safe base64":          base64.URLEncoding.EncodeToString([]byte(cred)),
+		"std base64 unpadded":      base64.RawStdEncoding.EncodeToString([]byte(cred)),
+		"url-safe base64 unpadded": base64.RawURLEncoding.EncodeToString([]byte(cred)),
+		"percent upper":            url.QueryEscape(cred),
+		"percent %20":              url.PathEscape(cred),
 	}
 	for name, form := range forms {
 		t.Run(name, func(t *testing.T) {
@@ -117,6 +122,43 @@ func TestHeaderRedactor_BasicPair(t *testing.T) {
 	r.Redact(h)
 
 	assert.Equal(t, "Basic [REDACTED]", h.Get("X-A"))
+}
+
+func TestHeaderRedactor_BasicPairUnpadded(t *testing.T) {
+	user, pass := "dummyuser", "dummypass"
+	pair := []byte(user + ":" + pass)
+	require.NotZero(t, len(pair)%3)
+	forms := map[string]string{
+		"std":      base64.RawStdEncoding.EncodeToString(pair),
+		"url-safe": base64.RawURLEncoding.EncodeToString(pair),
+	}
+	for name, form := range forms {
+		t.Run(name, func(t *testing.T) {
+			r := newTestRedactor(map[string]string{"username": user, "password": pass})
+			defer r.Zeroize()
+			h := gohttp.Header{"X-A": {"Basic " + form}}
+
+			r.Redact(h)
+
+			assert.Equal(t, "Basic [REDACTED]", h.Get("X-A"))
+		})
+	}
+}
+
+// The padded form must still win over its unpadded prefix, or a stray "="
+// would be left behind after the redaction token.
+func TestHeaderRedactor_PaddedFormLeavesNoPaddingBehind(t *testing.T) {
+	cred := dummyCredential
+	padded := base64.StdEncoding.EncodeToString([]byte(cred))
+	require.True(t, strings.HasSuffix(padded, "="))
+	r := newTestRedactor(map[string]string{"token": cred})
+	defer r.Zeroize()
+	h := gohttp.Header{"X-A": {"a" + padded + "b"}}
+
+	res := r.Redact(h)
+
+	assert.Equal(t, "a[REDACTED]b", h.Get("X-A"))
+	assert.Equal(t, 1, res.Count)
 }
 
 func TestHeaderRedactor_RawPairIsCoveredByPerValuePatterns(t *testing.T) {

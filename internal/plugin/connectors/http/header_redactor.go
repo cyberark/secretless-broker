@@ -291,7 +291,8 @@ func zeroBytes(b []byte) {
 }
 
 // variants returns fresh copies of v in each form a backend is likely to
-// reflect it: as-is, standard and URL-safe base64, and percent-encoded.
+// reflect it: as-is, standard and URL-safe base64 (padded and unpadded), and
+// percent-encoded.
 func variants(v []byte) [][]byte {
 	out := [][]byte{append([]byte(nil), v...)}
 	out = append(out, base64Variants(v)...)
@@ -299,8 +300,15 @@ func variants(v []byte) [][]byte {
 	return out
 }
 
+// base64Variants returns v in standard and URL-safe base64, padded and
+// unpadded. JWTs and URL parameters conventionally drop the "=" padding, so a
+// backend can reflect either form. When len(v) is a multiple of 3 the padded and
+// unpadded forms are identical and add() drops the duplicates.
 func base64Variants(v []byte) [][]byte {
-	encodings := []*base64.Encoding{base64.StdEncoding, base64.URLEncoding}
+	encodings := []*base64.Encoding{
+		base64.StdEncoding, base64.URLEncoding,
+		base64.RawStdEncoding, base64.RawURLEncoding,
+	}
 	out := make([][]byte, 0, len(encodings))
 	for _, enc := range encodings {
 		dst := make([]byte, enc.EncodedLen(len(v)))

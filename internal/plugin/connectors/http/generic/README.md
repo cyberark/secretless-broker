@@ -311,7 +311,11 @@ they reach the client, so the AI tool and its LLM provider never see it.
   percent-encoding. For
   Basic authentication the base64 form of the `username:password` pair is
   matched too. Overlapping matches are replaced by a single `[REDACTED]`.
-- A header whose *name* contains a match is dropped.
+- A header whose *name* contains a match is dropped, unless its whole name is
+  a standard HTTP field name (the RFC 7541 Appendix A names, such as
+  `Content-Type`, `Set-Cookie` and `Location`). Those headers are kept, but
+  their values are still redacted. The match is exact, so `Content-Type-<value>`
+  is still dropped.
 - `Content-Length`, `Transfer-Encoding`, `Content-Encoding`, `Trailer` and
   `Connection` are never rewritten or dropped, so message framing cannot break.
 - Only headers are redacted. A credential reflected in the response body is

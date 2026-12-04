@@ -12,7 +12,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
   base64, either padded or unpadded, or percent-encoded) cannot deliver it to
   the client. Matches are
   replaced with `[REDACTED]` and a header whose name contains a match is
-  dropped. Response bodies are not inspected and are passed through unchanged
+  dropped, unless its whole name is a standard HTTP field name (RFC 7541
+  Appendix A), such as `Content-Type`. Response bodies are not inspected and are passed through unchanged
   (threat T4 is partially mitigated). On by default; set
   `redactResponseHeaders: false` to disable it, in v2, v1 and CRD configs.
 - **Breaking:** The Conjur provider now rejects an Appliance or K8s Authentication

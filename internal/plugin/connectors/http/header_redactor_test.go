@@ -340,3 +340,65 @@ func TestLogRedactions(t *testing.T) {
 	assert.Contains(t, out, "[WARN]")
 	assert.Equal(t, 1, strings.Count(out, "[WARN]"), "no log when nothing was redacted")
 }
+
+func TestHeaderRedactor_StandardHeaderNameIsNeverDropped(t *testing.T) {
+	cases := []struct{ cred, header string }{
+		{"type", "Content-Type"},
+		{"cookie", "Set-Cookie"},
+		{"location", "Location"},
+		{"on", "Location"},
+		{"control", "Cache-Control"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.cred+"/"+tc.header, func(t *testing.T) {
+			r := newTestRedactor(map[string]string{"token": tc.cred})
+			defer r.Zeroize()
+			h := gohttp.Header{tc.header: {"v"}}
+
+			res := r.Redact(h)
+
+			assert.Equal(t, "v", h.Get(tc.header))
+			assert.Zero(t, res.DroppedHeaders)
+		})
+	}
+}
+
+func TestHeaderRedactor_StandardHeaderValueIsStillRedacted(t *testing.T) {
+	r := newTestRedactor(map[string]string{"token": "type"})
+	defer r.Zeroize()
+	h := gohttp.Header{"Content-Type": {"text/type"}}
+
+	res := r.Redact(h)
+
+	assert.Equal(t, "text/[REDACTED]", h.Get("Content-Type"))
+	assert.Equal(t, []string{"Content-Type"}, res.ValueHeaders)
+	assert.Zero(t, res.DroppedHeaders)
+}
+
+func TestHeaderRedactor_NonStandardNameWithStandardNameInsideIsDropped(t *testing.T) {
+	r := newTestRedactor(map[string]string{"token": "dummy-one"})
+	defer r.Zeroize()
+	h := gohttp.Header{
+		"Content-Type-Dummy-One":   {"v"},
+		"X-Content-Type-Dummy-One": {"v"},
+		"Content-Type":             {"text/plain"},
+	}
+
+	res := r.Redact(h)
+
+	assert.NotContains(t, h, "Content-Type-Dummy-One")
+	assert.NotContains(t, h, "X-Content-Type-Dummy-One")
+	assert.Equal(t, "text/plain", h.Get("Content-Type"))
+	assert.Equal(t, 2, res.DroppedHeaders)
+}
+
+func TestHeaderRedactor_StandardHeadersMatchRFC7541(t *testing.T) {
+	// RFC 7541 Appendix A has 61 entries. Dropping the pseudo-header entries
+	// and the repeated names leaves 47 distinct field names.
+	assert.Len(t, standardHeaders, 47)
+	for name := range standardHeaders {
+		assert.Equal(t, gohttp.CanonicalHeaderKey(name), name)
+	}
+	assert.Contains(t, standardHeaders, "Content-Type")
+	assert.Contains(t, standardHeaders, "Www-Authenticate")
+}

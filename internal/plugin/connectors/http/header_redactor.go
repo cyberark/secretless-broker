@@ -63,6 +63,35 @@ var framingHeaders = map[string]struct{}{
 	"Connection":        {},
 }
 
+// rfc7541StaticNames are the distinct, non-pseudo field names in the HPACK
+// static table, RFC 7541 Appendix A, copied as written.
+var rfc7541StaticNames = []string{
+	"accept", "accept-charset", "accept-encoding", "accept-language",
+	"accept-ranges", "access-control-allow-origin", "age", "allow",
+	"authorization", "cache-control", "content-disposition",
+	"content-encoding", "content-language", "content-length",
+	"content-location", "content-range", "content-type", "cookie", "date",
+	"etag", "expect", "expires", "from", "host", "if-match",
+	"if-modified-since", "if-none-match", "if-range", "if-unmodified-since",
+	"last-modified", "link", "location", "max-forwards", "proxy-authenticate",
+	"proxy-authorization", "range", "referer", "refresh", "retry-after",
+	"server", "set-cookie", "strict-transport-security", "transfer-encoding",
+	"user-agent", "vary", "via", "www-authenticate",
+}
+
+// standardHeaders holds the canonical form of every name in
+// rfc7541StaticNames. A header whose whole name is on this list is never
+// dropped for a name match: a backend can only pick from this fixed public
+// vocabulary, so such a name carries no credential. Matching is exact, so
+// "Content-Type-<secret>" is not protected.
+var standardHeaders = func() map[string]struct{} {
+	m := make(map[string]struct{}, len(rfc7541StaticNames))
+	for _, n := range rfc7541StaticNames {
+		m[gohttp.CanonicalHeaderKey(n)] = struct{}{}
+	}
+	return m
+}()
+
 // noopRedactor is used when redaction is disabled. It holds no
 // secret-derived buffers.
 type noopRedactor struct{}
@@ -186,14 +215,18 @@ func (r *patternRedactor) Zeroize() {
 }
 
 // Redact replaces matches in header values in place and removes any header
-// whose name contains a match. Framing headers are never touched.
+// whose name contains a match. Framing headers are never touched. A header
+// whose whole name is a standard field name is never dropped, but its values
+// are still redacted.
 func (r *patternRedactor) Redact(h gohttp.Header) RedactionResult {
 	var res RedactionResult
 	for name, values := range h {
-		if _, framing := framingHeaders[gohttp.CanonicalHeaderKey(name)]; framing {
+		canon := gohttp.CanonicalHeaderKey(name)
+		if _, framing := framingHeaders[canon]; framing {
 			continue
 		}
-		if r.nameMatches(name) {
+		_, standard := standardHeaders[canon]
+		if !standard && r.nameMatches(name) {
 			delete(h, name)
 			res.DroppedHeaders++
 			continue

@@ -13,6 +13,8 @@ import (
 type httpConfigYAML struct {
 	AuthenticateURLsMatching []string `yaml:"authenticateURLsMatching"`
 	UpstreamURL              string   `yaml:"upstreamURL"`
+	// RedactResponseHeaders is a pointer so an omitted key can default to true.
+	RedactResponseHeaders *bool `yaml:"redactResponseHeaders"`
 }
 
 // HTTPConfig represents service-specific configuration for service connectors
@@ -23,6 +25,10 @@ type HTTPConfig struct {
 	// host. This prevents credential exfiltration by ensuring that injected
 	// credentials are never sent to a client-controlled destination.
 	UpstreamURL *url.URL
+	// DisableResponseHeaderRedaction is true when the service sets
+	// "redactResponseHeaders: false". Redaction removes injected credential
+	// values from response headers (threat T4) and is on unless disabled.
+	DisableResponseHeaderRedaction bool
 }
 
 // HTTPAuthenticationStrategies are the different ways an http service
@@ -90,6 +96,8 @@ func NewHTTPConfig(cfgBytes []byte) (*HTTPConfig, error) {
 	return &HTTPConfig{
 		AuthenticateURLsMatching: AuthenticateURLsMatching,
 		UpstreamURL:              upstreamURL,
+		DisableResponseHeaderRedaction: cfg.RedactResponseHeaders != nil &&
+			!*cfg.RedactResponseHeaders,
 	}, nil
 }
 
@@ -101,10 +109,19 @@ func (cfg *httpConfigYAML) UnmarshalYAML(bytes []byte) error {
 	tempCfg := &struct {
 		AuthenticateURLsMatching interface{} `yaml:"authenticateURLsMatching"`
 		UpstreamURL              string      `yaml:"upstreamURL"`
+		RedactResponseHeaders    interface{} `yaml:"redactResponseHeaders"`
 	}{}
 	err := yaml.Unmarshal(bytes, tempCfg)
 	if err != nil {
 		return errors.New("http connectorConfig could not be parsed")
+	}
+
+	switch v := tempCfg.RedactResponseHeaders.(type) {
+	case nil:
+	case bool:
+		cfg.RedactResponseHeaders = &v
+	default:
+		return errors.New("'redactResponseHeaders' key has incorrect type, must be a boolean")
 	}
 
 	// Populate actual http config from tempCfg

@@ -699,3 +699,85 @@ type httpConnectorParseFail struct{}
 func (h *httpConnectorParseFail) Connect(_ *http.Request, _ connector.CredentialValuesByID) error {
 	return errors.New("parse fail")
 }
+
+// fixedResolver returns one dummy, low-entropy credential value.
+type fixedResolver struct{ value string }
+
+func (f *fixedResolver) Resolve(_ []*v2.Credential) (map[string][]byte, error) {
+	return map[string][]byte{"token": []byte(f.value)}, nil
+}
+func (f *fixedResolver) Provider(string) (v1.Provider, error) { return nil, nil }
+
+// TestCreateHTTPService_RedactResponseHeaders drives the redactResponseHeaders
+// key from connector YAML to a live response.
+func TestCreateHTTPService_RedactResponseHeaders(t *testing.T) {
+	const reflected = "dummy-credential-value"
+
+	cases := map[string]struct {
+		extraConfig string
+		wantHeader  string
+	}{
+		"omitted redacts":      {"", "[REDACTED]"},
+		"true redacts":         {"redactResponseHeaders: true\n", "[REDACTED]"},
+		"false passes through": {"redactResponseHeaders: false\n", reflected},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("X-Echo", reflected)
+				w.WriteHeader(200)
+			}))
+			defer upstream.Close()
+
+			ps := &proxyServices{logger: &testLogger{}, resolver: &fixedResolver{value: reflected}}
+			addr := freeLocalAddr(t)
+			svc, err := ps.createHTTPService(
+				v2.HTTPServiceConfig{
+					SharedListenOn: v2.NetworkAddress("tcp://" + addr),
+					SubserviceConfigs: []v2.Service{{
+						Name:        "echo-api",
+						Connector:   "recording",
+						Credentials: []*v2.Credential{{Name: "token", From: "conjur", Get: "x"}},
+						ConnectorConfig: []byte(fmt.Sprintf(
+							"authenticateURLsMatching:\n  - '^%s'\n%s",
+							regexp.QuoteMeta(upstream.URL), tc.extraConfig,
+						)),
+					}},
+				},
+				map[string]httpplugin.Plugin{"recording": &recordingHTTPPlugin{}},
+			)
+			require.NoError(t, err)
+			require.NoError(t, svc.Start())
+			t.Cleanup(func() { _ = svc.Stop() })
+
+			proxyURL, err := url.Parse("http://" + addr)
+			require.NoError(t, err)
+			transport := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
+			t.Cleanup(transport.CloseIdleConnections)
+
+			resp, err := (&http.Client{Transport: transport}).Get(upstream.URL + "/r")
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			assert.Equal(t, tc.wantHeader, resp.Header.Get("X-Echo"))
+		})
+	}
+}
+
+func TestCreateHTTPService_RedactResponseHeadersBadTypeIsConfigError(t *testing.T) {
+	ps := &proxyServices{logger: &testLogger{}, resolver: &mockResolver{}}
+
+	_, err := ps.createHTTPService(
+		v2.HTTPServiceConfig{
+			SharedListenOn: v2.NetworkAddress("tcp://localhost:0"),
+			SubserviceConfigs: []v2.Service{{
+				Connector:       "recording",
+				ConnectorConfig: []byte("authenticateURLsMatching: '.*'\nredactResponseHeaders: \"no\"\n"),
+			}},
+		},
+		map[string]httpplugin.Plugin{"recording": &recordingHTTPPlugin{}},
+	)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "redactResponseHeaders")
+}

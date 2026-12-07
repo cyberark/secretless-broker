@@ -226,8 +226,9 @@ appropriate error.
 
 Each HTTP connector service defines one or more regular expressions that
 identify which request URLs the service should handle. A request is only
-processed when its full URL string matches at least one pattern on a configured
-service.
+processed when at least one pattern on a configured service matches somewhere
+in its full URL string. Patterns are unanchored, so use `^` and `$` to pin
+them.
 
 **Requests that match no configured pattern are rejected with HTTP 403** and
 are not forwarded.
@@ -297,6 +298,69 @@ opt-out (`forceSSL: false`) as v2 file configs.
 `forceSSL` is also supported on HTTP handlers in v1 file configs and Kubernetes
 CRD (`kind: Configuration`) resources, so those deployments have the same
 opt-out (`forceSSL: false`) as v2 file configs.
+
+### `redactResponseHeaders` (defaults to `true`)
+
+A backend, or an intermediary such as a proxy or load balancer, can reflect an
+injected credential value back in its response. With `redactResponseHeaders`
+enabled, Secretless removes the credential from the **response headers** before
+they reach the client, so the AI tool and its LLM provider never see it.
+
+- Every match of a credential value is replaced with `[REDACTED]` in every
+  value of every header, including `Set-Cookie` and `Location`. A match is the
+  raw value, its standard or URL-safe base64 (padded or unpadded), or its
+  percent-encoding. For
+  Basic authentication the base64 form of the `username:password` pair is
+  matched too. Overlapping matches are replaced by a single `[REDACTED]`.
+- A header whose *name* contains a match is dropped, unless its whole name is
+  a standard HTTP field name (the RFC 7541 Appendix A names, such as
+  `Content-Type`, `Set-Cookie` and `Location`). Those headers are kept, but
+  their values are still redacted. The match is exact, so `Content-Type-<value>`
+  is still dropped.
+- `Content-Length`, `Transfer-Encoding`, `Content-Encoding`, `Trailer` and
+  `Connection` are never rewritten or dropped, so message framing cannot break.
+- Only headers are redacted. A credential reflected in the response body is
+  delivered unredacted; **scope**
+  [`authenticateURLsMatching`](#authenticateurlsmatching) to reduce the
+  exposure. Trailers are not forwarded to the client.
+- Secretless logs a `WARN` for each redacted response, naming the service, the
+  headers whose values were redacted and a count. It never logs a value, a
+  fragment of one, or the name of a dropped header.
+- A credential value shorter than eight bytes is still redacted, but is likely
+  to match ordinary header text, so Secretless warns once per service and
+  credential key.
+
+```yaml
+config:
+  redactResponseHeaders: false   # opt out; logs a [SECURITY] startup warning
+```
+
+`redactResponseHeaders` is also supported on HTTP handlers in v1 file configs
+and Kubernetes CRD resources. A value that is not a boolean is a configuration
+error.
+
+> **Residual risk: response bodies are not inspected.** A credential value
+> reflected in a response *body* reaches the client unredacted. Bodies, and
+> headers such as `Content-Length`, `Content-Encoding` and `Range`, pass through
+> exactly as without redaction. Treat threat T4 as partially mitigated. See
+> `adr/0001-redact-response-headers-only.md`.
+>
+> To reduce body-reflection exposure, **scope**
+> [`authenticateURLsMatching`](#authenticateurlsmatching) to the endpoints the
+> agent needs. A request that matches no pattern is rejected with a 403 and is
+> not forwarded. Anchor each pattern with `^` (patterns are unanchored, so
+> without it a pattern can match anywhere in the URL), and set
+> [`upstreamURL`](#upstreamurl-strongly-recommended).
+>
+> This is hardening for services with a few endpoints, not a full control. It
+> does not stop an allowed endpoint from reflecting a credential (for example in
+> an error body), and there is no deny list, so it is impractical for broad
+> APIs.
+
+> **Note:** anyone who can edit the Secretless configuration can set
+> `redactResponseHeaders: false`. Until configuration integrity controls land,
+> this is a switch for the operator and not a defense against a same-user
+> attacker.
 
 ### Limitations
 

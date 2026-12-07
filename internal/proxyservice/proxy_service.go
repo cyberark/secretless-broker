@@ -209,11 +209,12 @@ func (s *proxyServices) createHTTPService(
 		}
 
 		subservices = append(subservices, httpproxy.Subservice{
-			ConnectorID:              subCfg.Connector, // TODO: Rename connectorID
-			Connector:                curConnector,
-			RetrieveCredentials:      credsRetriever,
-			AuthenticateURLsMatching: httpCfg.AuthenticateURLsMatching,
-			UpstreamURL:              httpCfg.UpstreamURL,
+			DisableResponseHeaderRedaction: httpCfg.DisableResponseHeaderRedaction,
+			ConnectorID:                    subCfg.Connector, // TODO: Rename connectorID
+			Connector:                      curConnector,
+			RetrieveCredentials:            credsRetriever,
+			AuthenticateURLsMatching:       httpCfg.AuthenticateURLsMatching,
+			UpstreamURL:                    httpCfg.UpstreamURL,
 		})
 	}
 

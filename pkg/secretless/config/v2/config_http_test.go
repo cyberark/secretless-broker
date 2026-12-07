@@ -61,6 +61,32 @@ upstreamURL: "https://api.example.com:8443"
 	})
 }
 
+func TestNewHTTPConfig_RedactResponseHeaders(t *testing.T) {
+	cases := map[string]struct {
+		yaml        string
+		wantDisable bool
+		wantErr     string
+	}{
+		"omitted defaults to on": {yaml: "authenticateURLsMatching: \".*\"\n"},
+		"true is on":             {yaml: "authenticateURLsMatching: \".*\"\nredactResponseHeaders: true\n"},
+		"false disables":         {yaml: "authenticateURLsMatching: \".*\"\nredactResponseHeaders: false\n", wantDisable: true},
+		"string is an error":     {yaml: "authenticateURLsMatching: \".*\"\nredactResponseHeaders: \"false\"\n", wantErr: "'redactResponseHeaders' key has incorrect type, must be a boolean"},
+		"number is an error":     {yaml: "authenticateURLsMatching: \".*\"\nredactResponseHeaders: 0\n", wantErr: "'redactResponseHeaders' key has incorrect type, must be a boolean"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := NewHTTPConfig([]byte(tc.yaml))
+			if tc.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantDisable, cfg.DisableResponseHeaderRedaction)
+		})
+	}
+}
+
 func TestNewHTTPConfigYAML(t *testing.T) {
 	t.Run("'authenticateUrlsMatching' accepts a single string", func(t *testing.T) {
 		configFileContents := []byte(

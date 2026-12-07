@@ -25,9 +25,11 @@ func newV2ServiceFromListenerAndHandler(listener Listener, linkedHandler Handler
 		tempCfg := &struct {
 			AuthenticateURLsMatching []string `yaml:"authenticateURLsMatching"`
 			ForceSSL                 *bool    `yaml:"forceSSL,omitempty"`
+			RedactResponseHeaders    *bool    `yaml:"redactResponseHeaders,omitempty"`
 		}{
 			AuthenticateURLsMatching: linkedHandler.Match,
 			ForceSSL:                 linkedHandler.ForceSSL,
+			RedactResponseHeaders:    linkedHandler.RedactResponseHeaders,
 		}
 
 		connectorConfig, err = yaml.Marshal(tempCfg)

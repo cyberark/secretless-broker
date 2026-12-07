@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"sync"
 
 	"github.com/cyberark/secretless-broker/pkg/secretless/plugin/connector/http"
 	validation "github.com/go-ozzo/ozzo-validation"
@@ -41,6 +42,12 @@ type Subservice struct {
 	// credentials are fetched or injected. This prevents credential exfiltration
 	// to attacker-controlled hosts.
 	UpstreamURL *url.URL
+	// DisableResponseHeaderRedaction turns off redaction of injected
+	// credential values from response headers. The flag is deliberately
+	// inverted: the zero value leaves redaction on, so a Subservice built
+	// without this field fails safe. The user-facing setting,
+	// redactResponseHeaders, is positive and defaults to true.
+	DisableResponseHeaderRedaction bool
 }
 
 // Matches returns true if any of the patterns in the Subservice's
@@ -97,6 +104,17 @@ func NewProxyService(
 	// prevents IDE "possible nil dereference" warnings below -- better way?
 	logger = logger.(log.Logger)
 
+	for _, sub := range subservices {
+		if sub.DisableResponseHeaderRedaction {
+			logger.Warnf(
+				"[SECURITY] HTTP connector '%s' has redactResponseHeaders disabled. "+
+					"A credential reflected in a response header will reach the client. "+
+					"Anyone who can edit this configuration can disable redaction.",
+				sub.ConnectorID,
+			)
+		}
+	}
+
 	// Create the http.Transport
 
 	// TODO: Explanation of why we have to do this.  Add ability for user
@@ -143,6 +161,10 @@ type proxyService struct {
 	listener    net.Listener
 	logger      log.Logger
 	subservices []Subservice
+
+	// shortWarned records the connector and credential key pairs already
+	// reported as short, so each is reported once. It holds keys only.
+	shortWarned sync.Map
 }
 
 func (proxy *proxyService) matchingSubservices(r *gohttp.Request) []Subservice {
@@ -268,9 +290,35 @@ func (proxy *proxyService) ServeHTTP(w gohttp.ResponseWriter, r *gohttp.Request)
 		return
 	}
 
+	// Build the redactor from the credential values. It is zeroized in the
+	// same defer scope as the credentials.
+
+	var redactor headerRedactor = noopRedactor{}
+	if !subservice.DisableResponseHeaderRedaction {
+		redactor = newHeaderRedactor(creds)
+	}
+	defer redactor.Zeroize()
+	proxy.warnShortKeys(subservice.ConnectorID, redactor.ShortKeys())
+
 	// Send request to target service
 
-	proxy.handleRequest(w, r)
+	proxy.handleRequest(w, r, subservice.ConnectorID, redactor)
+}
+
+// warnShortKeys warns, once per connector and key, that a credential value is
+// short and so likely to redact ordinary response text. It logs the key name
+// only, never the value.
+func (proxy *proxyService) warnShortKeys(connectorID string, keys []string) {
+	for _, key := range keys {
+		if _, seen := proxy.shortWarned.LoadOrStore(connectorID+"\x00"+key, struct{}{}); seen {
+			continue
+		}
+		proxy.logger.Warnf(
+			"[SECURITY] HTTP connector '%s' credential '%s' is short; response "+
+				"header text that contains it will be redacted",
+			connectorID, key,
+		)
+	}
 }
 
 // validateProxyServerRules ensures that the request being made is a valid
@@ -346,7 +394,10 @@ func (proxy *proxyService) writeCredentialFetchError(
 // handleRequest sends the request to the target service and writes the response
 // back to the client.
 func (proxy *proxyService) handleRequest(
-	w gohttp.ResponseWriter, r *gohttp.Request,
+	w gohttp.ResponseWriter,
+	r *gohttp.Request,
+	connectorID string,
+	redactor headerRedactor,
 ) {
 	logger := proxy.logger
 
@@ -366,6 +417,8 @@ func (proxy *proxyService) handleRequest(
 	// Send response to client (everything below)
 
 	logger.Debugf("Received response status: %s\n", resp.Status)
+
+	logRedactions(logger, connectorID, redactor.Redact(resp.Header))
 
 	copyHeaders(w.Header(), resp.Header)
 

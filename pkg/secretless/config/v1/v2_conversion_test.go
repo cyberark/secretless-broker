@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	config_v2 "github.com/cyberark/secretless-broker/pkg/secretless/config/v2"
 )
@@ -133,6 +134,29 @@ forceSSL: false
 - ^http://aws*
 - amzn.com
 forceSSL: true
+`, string(v2Cfg.Services[0].ConnectorConfig))
+	})
+
+	t.Run("redactResponseHeaders is omitted from connectorConfig when unset", func(t *testing.T) {
+		v2Cfg, err := NewV2Config(v1HttpExample())
+		require.NoError(t, err)
+
+		assert.NotContains(t, string(v2Cfg.Services[0].ConnectorConfig), "redactResponseHeaders")
+	})
+
+	t.Run("redactResponseHeaders: false is passed through to connectorConfig", func(t *testing.T) {
+		v1Cfg := v1HttpExample()
+		optOut := false
+		v1Cfg.Handlers[0].RedactResponseHeaders = &optOut
+
+		v2Cfg, err := NewV2Config(v1Cfg)
+		require.NoError(t, err)
+
+		assert.Equal(t,
+			`authenticateURLsMatching:
+- ^http://aws*
+- amzn.com
+redactResponseHeaders: false
 `, string(v2Cfg.Services[0].ConnectorConfig))
 	})
 

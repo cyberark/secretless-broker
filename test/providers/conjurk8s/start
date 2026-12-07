@@ -1,0 +1,44 @@
+#!/bin/bash
+# Creates a kind cluster with Conjur OSS and the authn-k8s authenticator it07,
+# and loads the test image into it. See README.md.
+#
+# Runs on the runner, which needs only Docker. The cluster is created by
+# container/up, in the tools container.
+set -euo pipefail
+
+cd "$(dirname "$0")"
+. ./utils.sh
+
+./stop
+
+# bin/run_integration does not call ./stop when ./start fails: don't leak the
+# cluster on the runner's Docker daemon.
+trap 'rc=$?; trap - EXIT; if (( rc != 0 )); then ./stop || true; fi; exit $rc' EXIT
+
+mkdir -p "$state_dir"
+chmod 700 "$state_dir"
+echo "secretless-it07-$(od -An -N3 -tx1 /dev/urandom | tr -d " \n")" > "$state_dir/cluster-name"
+
+# The test runs in the repository's dev image, built by bin/build. CI builds
+# it for the node's architecture, amd64. Locally, e.g. on an arm64 Mac, the
+# node differs: build a copy of the image for the node's architecture instead.
+# The node runs on the Docker daemon's architecture.
+case "$(docker info --format '{{.Architecture}}')" in
+  x86_64) node_arch=amd64 ;;
+  aarch64) node_arch=arm64 ;;
+  *) echo "Unsupported architecture"; exit 1 ;;
+esac
+image="$TEST_IMAGE"
+if [[ "$(docker image inspect --format '{{.Architecture}}' "$image" 2>/dev/null)" != "$node_arch" ]]; then
+  image="secretless-dev:it07-$node_arch"
+  announce "Building $image from Dockerfile.dev for the cluster's architecture"
+  # Dockerfile.dev copies this (possibly empty) directory, which bin/build
+  # otherwise creates.
+  mkdir -p "$repo_dir/build_ca_certificate"
+  DOCKER_BUILDKIT=1 docker build --platform "linux/$node_arch" \
+    --build-arg "GOARCH=$node_arch" \
+    --file "$repo_dir/Dockerfile.dev" --tag "$image" "$repo_dir"
+fi
+echo "$image" > "$state_dir/test-image"
+
+in_tools_container up

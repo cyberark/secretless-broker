@@ -11,3 +11,6 @@ docker-compose.yml
 
 # We don't want Docker cache to break on Jenkinsfile changes
 Jenkinsfile
+
+# Local state of the Kubernetes integration tests: kubeconfig, data key
+**/.state

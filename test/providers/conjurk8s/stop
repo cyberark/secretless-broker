@@ -1,0 +1,12 @@
+#!/bin/bash
+# Deletes the kind cluster created by start and the run's state. Set
+# KEEP_KIND=true to keep the cluster for debugging. Runs container/down in the
+# tools container.
+set -euo pipefail
+
+cd "$(dirname "$0")"
+. ./utils.sh
+
+if [[ -f "$state_dir/cluster-name" ]]; then
+  in_tools_container down
+fi

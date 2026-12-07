@@ -1,0 +1,62 @@
+#!/bin/bash
+# Runs in the tools container, from ../start: creates the kind cluster, installs
+# Conjur OSS and configures the authn-k8s authenticator.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+. ./utils.sh
+
+announce "Creating kind cluster $(cluster_name)"
+kind create cluster --name "$(cluster_name)" --kubeconfig "$KUBECONFIG" --wait 180s
+connect_cluster
+
+announce "Installing Conjur OSS (chart $CONJUR_CHART_VERSION)"
+# A throwaway data key per run, kept out of the command line in a values file.
+data_key="$(docker run --rm cyberark/conjur:1.24.0 data-key generate | tr -d '\r\n')"
+[[ -n "$data_key" ]] || { echo "ERROR: could not generate a Conjur data key"; exit 1; }
+values_file="$state_dir/conjur-values.yml"
+(
+  umask 077
+  echo "dataKey: \"$data_key\"" > "$values_file"
+)
+# The certificate also names localhost: the test reaches the authenticator
+# through a proxy on localhost, see conjur_k8s_test.go.
+helm install conjur conjur-oss \
+  --repo "$CONJUR_CHART_REPO" --version "$CONJUR_CHART_VERSION" \
+  --namespace "$CONJUR_NAMESPACE" --create-namespace \
+  --values "$values_file" \
+  --set account.name=dev --set account.create=true \
+  --set "authenticators=authn\,authn-k8s/$AUTHENTICATOR_ID" \
+  --set service.external.enabled=false \
+  --set 'ssl.altNames[0]=localhost' \
+  --wait --timeout 6m
+
+# The chart has no setting for the token TTL. Setting it restarts Conjur.
+kubectl -n "$CONJUR_NAMESPACE" set env deploy/conjur-conjur-oss -c conjur-oss \
+  "CONJUR_HOST_AUTHORIZATION_TOKEN_TTL=$HOST_TOKEN_TTL"
+kubectl -n "$CONJUR_NAMESPACE" rollout status deploy/conjur-conjur-oss --timeout 5m
+conjur_exec conjurctl wait -r 240
+
+announce "Configuring the authn-k8s authenticator $AUTHENTICATOR_ID"
+conjur_exec sh -c 'cat > /tmp/policy.yml && conjurctl policy load dev /tmp/policy.yml >/dev/null' < policy.yml
+conjur_exec bash -c "cd /opt/conjur-server && bundle exec rake 'authn_k8s:ca_init[conjur/authn-k8s/$AUTHENTICATOR_ID]'" >/dev/null
+# The value matches secret in conjur_k8s_test.go. The admin API key and token
+# never leave the Conjur container.
+conjur_exec bash -s <<'SCRIPT'
+set -euo pipefail
+api_key=$(conjurctl role retrieve-key dev:user:admin | tr -d '\r\n')
+token=$(curl -sf -X POST --data "$api_key" http://localhost:8080/authn/dev/admin/authenticate | base64 -w0)
+curl -sf -o /dev/null -H "Authorization: Token token=\"$token\"" \
+  --data 'it07-s3cr3t' http://localhost:8080/secrets/dev/variable/it07%2Fsecret
+SCRIPT
+
+announce "Preparing the test namespace $TEST_NAMESPACE"
+kubectl create namespace "$TEST_NAMESPACE"
+kubectl -n "$CONJUR_NAMESPACE" get secret conjur-conjur-ssl-ca-cert \
+  -o jsonpath='{.data.tls\.crt}' | base64 -d > "$state_dir/conjur-ca.pem"
+kubectl -n "$TEST_NAMESPACE" create configmap conjur-cert \
+  --from-file=ssl-certificate="$state_dir/conjur-ca.pem"
+
+image="$(cat "$state_dir/test-image")"
+announce "Loading $image into the cluster"
+kind load docker-image "$image" --name "$(cluster_name)"

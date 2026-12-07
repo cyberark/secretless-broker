@@ -21,17 +21,11 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
-	"fmt"
 	"io"
-	"log"
 	"math/big"
-	"net"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
-	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -45,6 +39,7 @@ import (
 	plugin_v1 "github.com/cyberark/secretless-broker/internal/plugin/v1"
 	"github.com/cyberark/secretless-broker/internal/providers"
 	providererrors "github.com/cyberark/secretless-broker/internal/providers/errors"
+	"github.com/cyberark/secretless-broker/test/util/conjurtest"
 )
 
 const (
@@ -81,9 +76,9 @@ const (
 var refreshWARN = regexp.MustCompile(`WARN: Conjur provider could not authenticate, retrying in `)
 
 func TestIT07_JWTCachedTokenPartition(t *testing.T) {
-	logs := captureLogs(t)
+	logs := conjurtest.CaptureLogs(t)
 	applianceURL := requireEnv(t, "CONJUR_APPLIANCE_URL")
-	proxy := newBlockableProxy(t, applianceURL)
+	proxy := conjurtest.NewBlockableProxy(t, applianceURL)
 
 	jwtPath := configureAuthenticator(t, applianceURL)
 
@@ -304,113 +299,4 @@ func requireEnv(t *testing.T, name string) string {
 	value := os.Getenv(name)
 	require.NotEmpty(t, value, "%s must be set; run the test with ./start and ./test", name)
 	return value
-}
-
-// syncBuffer is a strings.Builder that is safe to write from the provider's
-// goroutines while the test reads it.
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf strings.Builder
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
-// captureLogs sends the standard logger, which the Conjur provider writes to,
-// to the returned buffer as well as to the test output, and restores it after
-// the test.
-func captureLogs(t *testing.T) *syncBuffer {
-	t.Helper()
-
-	buf := &syncBuffer{}
-	prevWriter := log.Writer()
-	log.SetOutput(io.MultiWriter(buf, prevWriter))
-	t.Cleanup(func() {
-		log.SetOutput(prevWriter)
-	})
-	return buf
-}
-
-// blockableProxy forwards TCP connections on localhost to Conjur until it is
-// blocked, after which nothing is listening and open connections are closed.
-// It forwards raw TCP, so the authn-k8s client's mutual TLS with Conjur is
-// unchanged.
-type blockableProxy struct {
-	listener net.Listener
-	target   string
-	mu       sync.Mutex
-	blocked  bool
-	conns    []net.Conn
-}
-
-func newBlockableProxy(t *testing.T, applianceURL string) *blockableProxy {
-	t.Helper()
-
-	u, err := url.Parse(applianceURL)
-	require.NoError(t, err)
-	target := u.Host
-	if u.Port() == "" {
-		target = net.JoinHostPort(u.Hostname(), "443")
-	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	p := &blockableProxy{listener: listener, target: target}
-	go p.serve()
-	t.Cleanup(p.Block)
-	return p
-}
-
-// URL is the https URL of the proxy. Conjur's certificate names localhost, see
-// start.
-func (p *blockableProxy) URL() string {
-	return fmt.Sprintf("https://localhost:%d", p.listener.Addr().(*net.TCPAddr).Port)
-}
-
-func (p *blockableProxy) serve() {
-	for {
-		client, err := p.listener.Accept()
-		if err != nil {
-			return
-		}
-		upstream, err := net.Dial("tcp", p.target)
-		if err != nil {
-			_ = client.Close()
-			continue
-		}
-		p.mu.Lock()
-		if p.blocked {
-			// Block() ran after Accept returned: don't let this
-			// connection outlive it.
-			p.mu.Unlock()
-			_ = client.Close()
-			_ = upstream.Close()
-			return
-		}
-		p.conns = append(p.conns, client, upstream)
-		p.mu.Unlock()
-		go func() { _, _ = io.Copy(upstream, client); _ = upstream.Close() }()
-		go func() { _, _ = io.Copy(client, upstream); _ = client.Close() }()
-	}
-}
-
-// Block stops accepting connections and closes the open ones. It can be called
-// more than once.
-func (p *blockableProxy) Block() {
-	_ = p.listener.Close()
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.blocked = true
-	for _, c := range p.conns {
-		_ = c.Close()
-	}
-	p.conns = nil
 }

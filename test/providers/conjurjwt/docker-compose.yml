@@ -1,0 +1,57 @@
+services:
+  pg:
+    image: postgres:15
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: password
+      POSTGRES_PASSWORD: SuperSecure
+
+  conjur:
+    image: cyberark/conjur:1.24.0
+    command: server -a dev -f /work/conjur.yml
+    environment:
+      DATABASE_URL: postgres://postgres:SuperSecure@pg/postgres
+      CONJUR_DATA_KEY: ${CONJUR_DATA_KEY:-} # exported by ./start
+      CONJUR_AUTHENTICATORS: authn,authn-jwt/it07
+      # Access tokens issued to hosts expire after 5 seconds, so the test can let
+      # one expire. Must match hostTokenTTL in conjur_jwt_test.go. (authn-jwt
+      # ignores the authenticator's token-ttl variable.)
+      CONJUR_HOST_AUTHORIZATION_TOKEN_TTL: 5
+      RAILS_ENV: development
+    ports:
+      - 80
+    volumes:
+      - .:/work
+    depends_on:
+      - pg
+
+  # The Conjur provider only talks to an https:// appliance URL. Conjur OSS
+  # serves plain HTTP, so nginx terminates TLS in front of it.
+  conjur-tls:
+    image: nginx:stable-alpine
+    ports:
+      - 443
+    volumes:
+      - ../../util/conjur-tls/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./conjur-tls-certs:/tls:ro
+    depends_on:
+      - conjur
+
+  test:
+    image: ${TEST_IMAGE:-secretless-dev}
+    command: go test -race -tags integration -v -run TestIT07 -timeout 4m ./test/providers/conjurjwt
+    user: secretless
+    environment:
+      CONJUR_APPLIANCE_URL: https://conjur-tls
+      CONJUR_CERT_FILE: /tls/conjur.pem
+      CONJUR_ACCOUNT: dev
+    volumes:
+      - ./conjur-tls-certs:/tls:ro
+      # The provider's authn-k8s/authn-jwt mode writes the access token here.
+      - type: tmpfs
+        target: /run/conjur
+        tmpfs:
+          mode: 0o1777
+    depends_on:
+      - conjur
+      - conjur-tls
+

@@ -14,3 +14,7 @@ Jenkinsfile
 
 # Local state of the Kubernetes integration tests: kubeconfig, data key
 **/.state
+
+# Throwaway credentials the Conjur integration tests write next to their scripts
+**/.env
+**/conjur-tls-certs

@@ -1,0 +1,27 @@
+#!/bin/bash -ex
+
+# bin/run_integration does not call ./stop when ./start fails, and gives each
+# run its own compose project, which a later ./stop wouldn't find: clean up here.
+trap 'rc=$?; trap - EXIT; if (( rc != 0 )); then ./stop || true; fi; exit $rc' EXIT
+
+./stop
+
+# Throwaway data key, generated per run so no key is committed to the repo.
+# Not traced by -x.
+set +x
+CONJUR_DATA_KEY=$(docker run --rm cyberark/conjur:1.24.0 data-key generate)
+export CONJUR_DATA_KEY
+set -x
+
+# Throwaway certificate for the TLS front end. The Conjur provider refuses a
+# non-https appliance URL, and Conjur OSS only serves plain HTTP.
+rm -rf conjur-tls-certs
+../../util/conjur-tls/gen-certs conjur-tls-certs
+
+docker compose up -d conjur
+docker compose exec -T conjur conjurctl wait -r 240
+docker compose up -d conjur-tls
+
+cat <<ENV > .env
+ADMIN_API_KEY=$(docker compose exec -T conjur conjurctl role retrieve-key dev:user:admin | tr -d '\r')
+ENV

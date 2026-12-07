@@ -40,6 +40,10 @@ fully mitigated.
 
 Invariants to keep when editing this code:
 
+- Wherever the docs say bodies are not redacted (README, ADR 0001,
+  CHANGELOG), keep this sentence: to reduce body-reflection exposure,
+  **scope** `authenticateURLsMatching` to the endpoints the agent needs.
+
 - Never log a credential value, a fragment of one, or the name of a dropped
   header. A header name that matched contains credential material.
 - Never rewrite or drop a framing header (`Content-Length`,

@@ -226,8 +226,9 @@ appropriate error.
 
 Each HTTP connector service defines one or more regular expressions that
 identify which request URLs the service should handle. A request is only
-processed when its full URL string matches at least one pattern on a configured
-service.
+processed when at least one pattern on a configured service matches somewhere
+in its full URL string. Patterns are unanchored, so use `^` and `$` to pin
+them.
 
 **Requests that match no configured pattern are rejected with HTTP 403** and
 are not forwarded.
@@ -319,7 +320,9 @@ they reach the client, so the AI tool and its LLM provider never see it.
 - `Content-Length`, `Transfer-Encoding`, `Content-Encoding`, `Trailer` and
   `Connection` are never rewritten or dropped, so message framing cannot break.
 - Only headers are redacted. A credential reflected in the response body is
-  delivered unredacted. Trailers are not forwarded to the client.
+  delivered unredacted; **scope**
+  [`authenticateURLsMatching`](#authenticateurlsmatching) to reduce the
+  exposure. Trailers are not forwarded to the client.
 - Secretless logs a `WARN` for each redacted response, naming the service, the
   headers whose values were redacted and a count. It never logs a value, a
   fragment of one, or the name of a dropped header.
@@ -341,6 +344,18 @@ error.
 > headers such as `Content-Length`, `Content-Encoding` and `Range`, pass through
 > exactly as without redaction. Treat threat T4 as partially mitigated. See
 > `adr/0001-redact-response-headers-only.md`.
+>
+> To reduce body-reflection exposure, **scope**
+> [`authenticateURLsMatching`](#authenticateurlsmatching) to the endpoints the
+> agent needs. A request that matches no pattern is rejected with a 403 and is
+> not forwarded. Anchor each pattern with `^` (patterns are unanchored, so
+> without it a pattern can match anywhere in the URL), and set
+> [`upstreamURL`](#upstreamurl-strongly-recommended).
+>
+> This is hardening for services with a few endpoints, not a full control. It
+> does not stop an allowed endpoint from reflecting a credential (for example in
+> an error body), and there is no deny list, so it is impractical for broad
+> APIs.
 
 > **Note:** anyone who can edit the Secretless configuration can set
 > `redactResponseHeaders: false`. Until configuration integrity controls land,

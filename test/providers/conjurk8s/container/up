@@ -6,6 +6,14 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 . ./utils.sh
 
+# bin/run_integration only shows this script's output: on failure, show what the
+# cluster was doing.
+trap 'rc=$?; trap - EXIT; if (( rc != 0 )); then
+  echo "ERROR: up failed (exit $rc); Conjur pods and events:" >&2
+  kubectl -n "$CONJUR_NAMESPACE" get pods -o wide >&2 || true
+  kubectl -n "$CONJUR_NAMESPACE" get events --sort-by=.lastTimestamp 2>&1 | tail -30 >&2 || true
+fi; exit $rc' EXIT
+
 announce "Creating kind cluster $(cluster_name)"
 kind create cluster --name "$(cluster_name)" --kubeconfig "$KUBECONFIG" --wait 180s
 connect_cluster

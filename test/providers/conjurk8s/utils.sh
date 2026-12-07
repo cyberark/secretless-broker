@@ -76,10 +76,14 @@ connect_cluster() {
   kind get kubeconfig --internal --name "$(cluster_name)" > "$KUBECONFIG"
 }
 
-# conjur_pod prints the name of the running Conjur pod.
+# conjur_pod prints the name of the running Conjur pod. A pod that is being
+# deleted stays Running until it is gone, e.g. the old one after the rollout
+# that sets the token TTL, and commands run in it are killed (exit code 137).
 conjur_pod() {
-  kubectl -n "$CONJUR_NAMESPACE" get pod -l app=conjur-oss \
-    --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}'
+  local pod
+  pod="$(kubectl -n "$CONJUR_NAMESPACE" get pod -l app=conjur-oss -o go-template='{{range .items}}{{if and (not .metadata.deletionTimestamp) (eq .status.phase "Running")}}{{.metadata.name}}{{"\n"}}{{end}}{{end}}' | head -n 1)"
+  [[ -n "$pod" ]] || { echo "ERROR: no running Conjur pod that is not being deleted" >&2; return 1; }
+  echo "$pod"
 }
 
 # conjur_exec runs a command in the Conjur server container.

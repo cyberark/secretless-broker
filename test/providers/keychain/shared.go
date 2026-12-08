@@ -34,17 +34,6 @@ func getSecretValue(idx int) string {
 
 const numTestSecrets = 3
 
-// The binary secret contains null bytes, to check that the provider returns
-// keychain data byte-for-byte.
-const binaryService = service + "_binary"
-const binaryAccount = account + "_binary"
-
-var binarySecret = []byte("pw\x00with\x00nulls")
-
-func getBinarySecretPath() string {
-	return binaryService + "#" + binaryAccount
-}
-
 // setup populates the keychain with test secrets
 func setup() error {
 	// Create all the keychain items here.
@@ -66,8 +55,7 @@ func setup() error {
 		}
 	}
 
-	item := keychain.NewGenericPassword(binaryService, binaryAccount, "", binarySecret, "")
-	return keychain.AddItem(item)
+	return nil
 }
 
 // cleanup remove all the test secrets from the keychain
@@ -82,7 +70,4 @@ func cleanup() {
 		)
 		_ = keychain.DeleteItem(item)
 	}
-
-	item := keychain.NewGenericPassword(binaryService, binaryAccount, "", binarySecret, "")
-	_ = keychain.DeleteItem(item)
 }

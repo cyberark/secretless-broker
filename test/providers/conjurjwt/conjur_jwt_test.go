@@ -66,9 +66,21 @@ const (
 	loginBound = 3 * time.Minute
 	callBound  = 30 * time.Second
 
-	// expiryDeadline bounds how long after the latest expiry Conjur may still
-	// accept the token: Conjur checks expiry with second granularity.
+	// expiryDeadline bounds how long after the token's exp Conjur may still
+	// accept it: Conjur checks expiry with second granularity.
 	expiryDeadline = 3 * time.Second
+
+	// expirySlack is the margin around the token's exp claim, for the clocks of
+	// the test and Conjur and the second granularity of exp: the provider must
+	// serve until this long before exp, and may only fail this long before it.
+	expirySlack = 500 * time.Millisecond
+
+	// minTokenLife is the least token life that must be left at the block for
+	// the test to be meaningful: the first failed refresh comes about one
+	// refresh interval after the block, and the provider must serve after it.
+	// The refresh loop keeps the token's remaining life near hostTokenTTL, so
+	// less than this means the test environment, not the provider, is broken.
+	minTokenLife = 3 * time.Second
 )
 
 // refreshWARN matches the provider's WARN for a failed authentication attempt
@@ -96,7 +108,6 @@ func TestIT07_JWTCachedTokenPartition(t *testing.T) {
 
 	// The first request logs in with authn-jwt through the proxy; the token it
 	// gets is the cached token the rest of the test relies on.
-	loggedInAt := time.Now()
 	requireValue(t, provider, loginBound)
 
 	proxy.Block()
@@ -107,44 +118,45 @@ func TestIT07_JWTCachedTokenPartition(t *testing.T) {
 	refreshWarned := func() bool {
 		return refreshWARN.MatchString(logs.String()[logLenAtBlock:])
 	}
-	// The refresh loop issues a new token every second, so the token in use at
-	// the block was issued at some point after the login. Conjur checks expiry
-	// with second granularity, so it is valid until at least one second short
-	// of its TTL after the login (earliestExpiry), and expires at the latest
-	// one TTL after the block (latestExpiry).
-	earliestExpiry := loggedInAt.Add(hostTokenTTL - time.Second)
-	latestExpiry := blockedAt.Add(hostTokenTTL)
-	t.Logf("logged in %s before the authenticator was blocked",
-		blockedAt.Sub(loggedInAt).Round(time.Millisecond))
+	// The refresh loop renews the token every second, so the token in use at the
+	// block was issued shortly before it, whatever time the login took. Its own
+	// exp claim is when Conjur starts rejecting it; no refresh can replace it
+	// now. Timing from the login instead would let a slow login shorten the
+	// check until a provider that refuses requests after the first failed
+	// refresh passes.
+	expiresAt := conjurtest.TokenExpiry(t, conjurtest.AccessTokenFile)
+	t.Logf("cached token expires %s after the block", expiresAt.Sub(blockedAt).Round(time.Millisecond))
+	require.GreaterOrEqual(t, expiresAt.Sub(blockedAt), minTokenLife,
+		"the cached token has too little life left to tell a provider that serves it from one that does not")
 
 	t.Run("Provides with the cached token while the authenticator is partitioned", func(t *testing.T) {
 		var warnAt time.Time
-		// Until a second before the earliest expiry, the cached token must serve.
-		for time.Now().Before(earliestExpiry.Add(-time.Second)) {
-			requireValue(t, provider, callBound)
-			if warnAt.IsZero() && refreshWarned() {
+		servedAfterWarn := 0
+		// Until just before the token expires, the cached token must serve, also
+		// after the refresh has failed.
+		for time.Now().Before(expiresAt.Add(-expirySlack)) {
+			warned := refreshWarned()
+			if warned && warnAt.IsZero() {
 				warnAt = time.Now()
+				t.Logf("first WARN %s after the block", warnAt.Sub(blockedAt).Round(time.Millisecond))
+			}
+			requireValue(t, provider, callBound)
+			if warned {
+				servedAfterWarn++
 			}
 			time.Sleep(200 * time.Millisecond)
 		}
-		// The first refresh attempt after the block comes about one interval
-		// later. Give a slow first login, which delays it, until the latest
-		// expiry, without calling GetValues, as the token may have expired.
-		for warnAt.IsZero() && time.Now().Before(latestExpiry) {
-			if refreshWarned() {
-				warnAt = time.Now()
-			}
-			time.Sleep(100 * time.Millisecond)
-		}
 		require.False(t, warnAt.IsZero(),
-			"no WARN for a failed refresh within the TTL; log:\n%s", logs.String())
-		t.Logf("first WARN %s after the block", warnAt.Sub(blockedAt).Round(time.Millisecond))
+			"no WARN for a failed refresh before the token expired; log:\n%s", logs.String())
+		require.Positive(t, servedAfterWarn,
+			"the provider did not serve the secret after the first failed refresh")
+		t.Logf("served %d times after the first failed refresh", servedAfterWarn)
 	})
 
 	t.Run("Fails with ErrAuthFailed once the cached token expires", func(t *testing.T) {
 		var fetchErr *providererrors.CredentialFetchError
 		var failedAt time.Time
-		for deadline := latestExpiry.Add(expiryDeadline); time.Now().Before(deadline); {
+		for deadline := expiresAt.Add(expiryDeadline); time.Now().Before(deadline); {
 			values, err := getValues(t, provider, callBound)
 			require.NoError(t, err)
 			if values[variableID].Error != nil {
@@ -157,7 +169,7 @@ func TestIT07_JWTCachedTokenPartition(t *testing.T) {
 			}
 			time.Sleep(200 * time.Millisecond)
 		}
-		require.NotNil(t, fetchErr, "the provider still served the secret %s after the TTL", expiryDeadline)
+		require.NotNil(t, fetchErr, "the provider still served the secret %s after the token expired", expiryDeadline)
 
 		assert.Equal(t, providererrors.ErrAuthFailed, fetchErr.Code)
 		assert.Equal(t, "conjur", fetchErr.Provider)
@@ -166,10 +178,9 @@ func TestIT07_JWTCachedTokenPartition(t *testing.T) {
 		// K8s mode's hint.
 		assert.Contains(t, fetchErr.Message, "Conjur rejected the credentials")
 		assert.Contains(t, fetchErr.Message, "CONJUR_AUTHN_URL")
-		assert.True(t, failedAt.After(earliestExpiry),
-			"ErrAuthFailed came %s after login, before the %s TTL elapsed",
-			failedAt.Sub(loggedInAt), hostTokenTTL)
-		t.Logf("ErrAuthFailed %s after login", failedAt.Sub(loggedInAt).Round(time.Millisecond))
+		assert.True(t, failedAt.After(expiresAt.Add(-expirySlack)),
+			"ErrAuthFailed came %s before the token's exp", expiresAt.Sub(failedAt))
+		t.Logf("ErrAuthFailed %s after exp", failedAt.Sub(expiresAt).Round(time.Millisecond))
 	})
 
 	assert.NotContains(t, logs.String(), secret, "the secret value must not be logged")

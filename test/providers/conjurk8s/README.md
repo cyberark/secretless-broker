@@ -23,17 +23,21 @@ Conjur issues host tokens that live for 5 seconds
 (`CONJUR_HOST_AUTHORIZATION_TOKEN_TTL`), and the provider refreshes every second
 (`CONJUR_TOKEN_TIMEOUT`). The test:
 
-1. Logs in through the proxy, and blocks it.
-2. Gets the secret with the cached token, until 1 second before the earliest
-   time it can expire, and checks that the refresh loop's WARN, `Conjur provider
-   could not authenticate, retrying in ...`, appears.
-3. After the TTL, gets `auth_failed` ("Conjur rejected the credentials", with the
-   `CONJUR_AUTHN_URL` hint) within 3 seconds of the latest time the token can
-   expire, and not before the earliest.
+1. Logs in through the proxy, blocks it, and reads the cached token's own `exp`
+   claim from `/run/conjur/access-token`. It fails if less than 3 seconds of
+   token life is left, since the check would then prove nothing.
+2. Gets the secret with the cached token until half a second before `exp`, and
+   checks that the refresh loop's WARN, `Conjur provider could not authenticate,
+   retrying in ...`, appears and that the secret is still served after it.
+3. Gets `auth_failed` ("Conjur rejected the credentials", with the
+   `CONJUR_AUTHN_URL` hint) within 3 seconds after `exp`, and not before half a
+   second short of it.
 
-The refresh loop issues a new token every second, and Conjur checks expiry with
-second granularity, so the token in use when the proxy is blocked expires
-between 1 second short of the TTL after the login, and the TTL after the block.
+The refresh loop issues a new token every second, so the token in use when the
+proxy is blocked was issued shortly before it, however long the login took.
+Timing from the login instead of from `exp` would let a slow login shorten the
+serving check until a provider that refuses requests after the first failed
+refresh passes.
 
 Every `GetValues` call is bounded, so a hang fails the test. The binary is built
 with the race detector.

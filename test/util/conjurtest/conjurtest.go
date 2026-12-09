@@ -3,14 +3,18 @@
 package conjurtest
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -47,6 +51,38 @@ func CaptureLogs(t *testing.T) *SyncBuffer {
 		log.SetOutput(prevWriter)
 	})
 	return buf
+}
+
+// AccessTokenFile is where the provider's refresh loop writes the access token
+// it logs in with, in both authn-k8s and authn-jwt modes.
+const AccessTokenFile = "/run/conjur/access-token"
+
+// TokenExpiry returns the expiry (the exp claim) of the Conjur access token in
+// the file at path. It is the token's own expiry, as Conjur checks it, which
+// does not depend on when the test logged in or how long that took.
+func TokenExpiry(t *testing.T, path string) time.Time {
+	t.Helper()
+
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var token struct {
+		Payload string `json:"payload"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &token), "%s is not a Conjur access token", path)
+	// Conjur encodes the payload as base64, standard or URL alphabet, with or
+	// without padding.
+	encoded := strings.TrimRight(token.Payload, "=")
+	payload, err := base64.RawStdEncoding.DecodeString(encoded)
+	if err != nil {
+		payload, err = base64.RawURLEncoding.DecodeString(encoded)
+	}
+	require.NoError(t, err)
+	var claims struct {
+		Exp int64 `json:"exp"`
+	}
+	require.NoError(t, json.Unmarshal(payload, &claims))
+	require.NotZero(t, claims.Exp, "the access token in %s has no exp claim", path)
+	return time.Unix(claims.Exp, 0)
 }
 
 // BlockableProxy forwards TCP connections on localhost to Conjur until it is

@@ -58,6 +58,8 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
   written token. This requires a writable token directory and a token file that
   is not a single-file mount (e.g. a `subPath`); otherwise authentication fails
   with `CAKC084` (CNJR-15661).
+- Updated the Go toolchain to 1.27.4, which the latest `conjur-authn-k8s-client`
+  requires. The gosec scan pins the same version.
 
 ## [2.0.1] - 2026-10-21
 

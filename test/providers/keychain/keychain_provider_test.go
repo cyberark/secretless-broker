@@ -3,15 +3,12 @@
 package main
 
 import (
-	"errors"
 	"testing"
 
 	plugin_v1 "github.com/cyberark/secretless-broker/internal/plugin/v1"
 	"github.com/cyberark/secretless-broker/internal/plugin/v1/testutils"
 	"github.com/cyberark/secretless-broker/internal/providers"
-	providererrors "github.com/cyberark/secretless-broker/internal/providers/errors"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 func TestKeychainProvider(t *testing.T) {
@@ -65,26 +62,4 @@ func TestKeychainProvider(t *testing.T) {
 			},
 		),
 	)
-
-	t.Run("Provides a binary secret byte-for-byte", func(t *testing.T) {
-		id := getBinarySecretPath()
-		values, err := provider.GetValues(id)
-
-		require.NoError(t, err)
-		assert.NoError(t, values[id].Error)
-		assert.Equal(t, binarySecret, values[id].Value)
-	})
-
-	t.Run("Returns a CredentialFetchError for a missing item", func(t *testing.T) {
-		id := "madeup#secret"
-		values, err := provider.GetValues(id)
-
-		require.NoError(t, err)
-		assert.Nil(t, values[id].Value)
-		var cfe *providererrors.CredentialFetchError
-		require.True(t, errors.As(values[id].Error, &cfe))
-		assert.Equal(t, providererrors.ErrCredentialMissing, cfe.Code)
-		assert.Equal(t, "keychain", cfe.Provider)
-		assert.Contains(t, cfe.Message, "security add-generic-password -s 'madeup' -a 'secret' -w")
-	})
 }

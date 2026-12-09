@@ -117,7 +117,7 @@ func TestIT12_LogScrub(t *testing.T) {
 	require.GreaterOrEqual(t, status, http.StatusInternalServerError, "the upstream is down: %s", body)
 
 	output := logs.String()
-	require.Contains(t, output, "WARN: Conjur provider found conflicting authentication settings",
+	require.Regexp(t, `WARN: Conjur provider .*ignoring CONJUR_AUTHN_URL`, output,
 		"the scan is only meaningful if the WARN was logged")
 	// Lines only the broker writes, so the test's own logging can't satisfy
 	// these.

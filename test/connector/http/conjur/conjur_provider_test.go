@@ -60,7 +60,7 @@ func TestConjur_Provider(t *testing.T) {
 		require.NoError(t, err)
 		assert.Nil(t, values["foobar"].Value)
 		fetchErr := assertCredentialFetchError(t, values["foobar"].Error, providererrors.ErrCredentialMissing)
-		assert.Contains(t, fetchErr.Message, "the Conjur variable was not found")
+		assert.Contains(t, fetchErr.Message, "The Conjur variable was not found")
 		assert.NotContains(t, fetchErr.Message, "foobar", "the variable ID must not reach the client")
 		assert.NotContains(t, fetchErr.Message, "CONJ00076E")
 	})
@@ -82,7 +82,7 @@ func TestConjur_Provider_InvalidAPIKey(t *testing.T) {
 	require.NoError(t, err)
 
 	for id, message := range map[string]string{
-		"db/password": "Conjur rejected the credentials of the Secretless identity",
+		"db/password": "Failed to authenticate with Conjur",
 		"accessToken": "Conjur rejected the API key of the configured login",
 	} {
 		t.Run(id, func(t *testing.T) {
@@ -157,8 +157,10 @@ func TestConjur_Provider_ConflictingAuthnURL(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Contains(t, logs.String(), "WARN:")
-	for _, name := range []string{"CONJUR_AUTHN_LOGIN", "CONJUR_AUTHN_API_KEY", "CONJUR_AUTHN_URL"} {
-		assert.Contains(t, logs.String(), name)
+	assert.Contains(t, logs.String(), "ignoring CONJUR_AUTHN_URL")
+	// The API key settings are used by the selected mode, so they are not ignored.
+	for _, name := range []string{"CONJUR_AUTHN_LOGIN", "CONJUR_AUTHN_API_KEY"} {
+		assert.NotContains(t, logs.String(), name)
 	}
 
 	t.Run("Provides", testutils.CanProvide(provider, "db/password", "secret"))

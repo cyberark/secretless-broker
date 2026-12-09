@@ -41,20 +41,21 @@ func newRetrieveError(mode authnMode, err error) error {
 		case conjurErr.Code == http.StatusUnauthorized:
 			return newCredentialFetchError(
 				providererrors.ErrAuthFailed,
-				"Conjur rejected the credentials of the Secretless identity while retrieving the variable; %s",
+				"Failed to authenticate with Conjur: %s",
 				rejectedCredentialsHint(mode),
 			)
 		case conjurErr.Code == http.StatusForbidden:
 			return newCredentialFetchError(
 				providererrors.ErrRetrieveFailed,
-				"Conjur denied access to the variable; grant the Conjur identity used by "+
-					"Secretless the execute privilege on it in Conjur policy",
+				"Conjur variable exists, but access was denied. Check that your Conjur identity "+
+					"has been granted execute privilege on the variable.",
 			)
 		case isVariableNotFound(conjurErr):
 			return newCredentialFetchError(
 				providererrors.ErrCredentialMissing,
-				"the Conjur variable was not found or has no value; check the credential's "+
-					"'get' value in secretless.yml and that the variable has a value in Conjur",
+				"The Conjur variable was not found, does not exist or has an empty value. "+
+					"Check that the variable path is correct and points to an Conjur variable "+
+					"that your role has execute permission over.",
 			)
 		case isServerUnavailable(conjurErr.Code):
 			return newCredentialFetchError(
@@ -69,12 +70,50 @@ func newRetrieveError(mode authnMode, err error) error {
 		return newCertificateError(purpose)
 	case errors.As(err, &urlErr):
 		return newUnreachableError(purpose)
+	default:
+		return newUnexpectedResponseError(purpose)
+	}
+}
+
+// newRefreshError maps a failed refresh of the access token, which precedes every
+// retrieval of a variable, to a *CredentialFetchError. Whatever its status, a
+// rejection by Conjur is about the credentials, unlike a rejected retrieval:
+// Conjur answers the refresh of an expired stored OIDC session with 401 or,
+// because the SDK then replays an empty authorization code, 400. Like
+// newRetrieveError, it never includes err.
+func newRefreshError(mode authnMode, err error) error {
+	purpose := "while authenticating"
+	var conjurErr *response.ConjurError
+	var certErr *tls.CertificateVerificationError
+	var urlErr *url.Error
+	switch {
+	case errors.As(err, &conjurErr):
+		switch {
+		case isRefreshRejected(err):
+			return newCredentialFetchError(
+				providererrors.ErrAuthFailed,
+				"Failed to authenticate with Conjur: %s",
+				rejectedCredentialsHint(mode),
+			)
+		case isServerUnavailable(conjurErr.Code):
+			return newCredentialFetchError(
+				providererrors.ErrRetrieveFailed,
+				"Conjur failed to issue an access token; check that the Conjur "+
+					"server is healthy, then retry the request",
+			)
+		default:
+			return newUnexpectedResponseError(purpose)
+		}
+	case errors.As(err, &certErr):
+		return newCertificateError(purpose)
+	case errors.As(err, &urlErr):
+		return newUnreachableError(purpose)
 	case mode == authnModeTokenFile:
 		// Outside an HTTP or network failure, the client fails to read or
 		// parse the access token, which in this mode comes from the file.
 		return newCredentialFetchError(
 			providererrors.ErrRetrieveFailed,
-			"the Conjur access token for retrieving the variable could not be read; "+
+			"the Conjur access token could not be read; "+
 				"check that CONJUR_AUTHN_TOKEN_FILE names a file holding a current Conjur access token",
 		)
 	default:
@@ -268,9 +307,10 @@ func newSessionError() error {
 	}
 }
 
-// isSessionRejected reports whether err, from retrieving a secret, is Conjur
-// rejecting the session: it answers 401 to a rejected access token. Other
-// statuses, including 400, concern the request or the secret.
+// isSessionRejected reports whether err, from retrieving a secret with a freshly
+// refreshed access token, is Conjur rejecting that token (e.g. it was revoked
+// since): it answers 401. Other statuses, including 400, concern the request or
+// the secret.
 func isSessionRejected(err error) bool {
 	var conjurErr *response.ConjurError
 	if !errors.As(err, &conjurErr) {
@@ -280,23 +320,16 @@ func isSessionRejected(err error) bool {
 }
 
 // isRefreshRejected reports whether err, from refreshing the access token, is
-// Conjur rejecting the stored session. A refresh with an expired stored OIDC
-// session is answered with 401 or, because the SDK then replays an empty
-// authorization code, 400 (CONJ00009E), which can't be told apart by the
-// status. Other failures say nothing about the session: Conjur being
-// unreachable or answering 5xx, or a failure inside the SDK.
+// Conjur rejecting the credentials: 401, or 400, which is how it answers a
+// refresh with an expired stored OIDC session. Other failures say nothing about
+// the credentials: Conjur being unreachable or answering 5xx, or a failure inside
+// the SDK.
 func isRefreshRejected(err error) bool {
 	var conjurErr *response.ConjurError
 	if !errors.As(err, &conjurErr) {
 		return false
 	}
 	return conjurErr.Code == http.StatusUnauthorized || conjurErr.Code == http.StatusBadRequest
-}
-
-// isBadRequest reports whether err is Conjur answering 400.
-func isBadRequest(err error) bool {
-	var conjurErr *response.ConjurError
-	return errors.As(err, &conjurErr) && conjurErr.Code == http.StatusBadRequest
 }
 
 // newK8sAuthenticateError is returned when the Kubernetes authenticator cannot

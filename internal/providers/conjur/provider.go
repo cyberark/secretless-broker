@@ -55,10 +55,6 @@ type ConjurClient interface {
 // K8s in-process mode.
 type ClientFactory func(conjurapi.Config, ...conjurapi.Telemetry) (ConjurClient, error)
 
-// StorageModeSetter sets the conjurapi package-level default credential
-// storage mode.
-type StorageModeSetter func(conjurapi.CredentialStorageMode)
-
 // authenticatorFactory constructs the Conjur Kubernetes authenticator used in
 // the K8s in-process mode.
 type authenticatorFactory func(authnConfig.Configuration) (authenticator.Authenticator, error)
@@ -111,10 +107,9 @@ type Provider struct {
 	// Authn URL for K8s-authenticator based auth
 	AuthnURL string
 
-	mode              authnMode
-	tokenFile         string
-	clientFactory     ClientFactory
-	storageModeSetter StorageModeSetter
+	mode          authnMode
+	tokenFile     string
+	clientFactory ClientFactory
 	// configLoader is nil for the default, conjurapi.LoadConfig.
 	configLoader ConfigLoader
 
@@ -187,7 +182,7 @@ func (p *Provider) newClient(config conjurapi.Config, telemetry ...conjurapi.Tel
 // and the client constructed on the first GetValue call, so no network calls and
 // no credential storage reads are made here.
 func ProviderFactory(options plugin_v1.ProviderOptions) (plugin_v1.Provider, error) {
-	provider, err := newProvider(options, nil, conjurapi.WithDefaultCredentialStorageMode)
+	provider, err := newProvider(options, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -199,7 +194,6 @@ func ProviderFactory(options plugin_v1.ProviderOptions) (plugin_v1.Provider, err
 func newProvider(
 	options plugin_v1.ProviderOptions,
 	clientFactory ClientFactory,
-	storageModeSetter StorageModeSetter,
 ) (*Provider, error) {
 	var err error
 
@@ -209,18 +203,17 @@ func newProvider(
 	}
 
 	provider := &Provider{
-		Name:              options.Name,
-		Username:          os.Getenv("CONJUR_AUTHN_LOGIN"),
-		APIKey:            os.Getenv("CONJUR_AUTHN_API_KEY"),
-		AuthnURL:          os.Getenv("CONJUR_AUTHN_URL"),
-		Version:           version,
-		tokenFile:         os.Getenv("CONJUR_AUTHN_TOKEN_FILE"),
-		clientFactory:     clientFactory,
-		storageModeSetter: storageModeSetter,
-		k8sTokenFile:      authenticatorTokenFile,
-		newAuthenticator:  newDefaultAuthenticator,
-		refresh:           refreshOptions{newBackOff: newDefaultBackOff},
-		closeTimeout:      defaultCloseTimeout,
+		Name:             options.Name,
+		Username:         os.Getenv("CONJUR_AUTHN_LOGIN"),
+		APIKey:           os.Getenv("CONJUR_AUTHN_API_KEY"),
+		AuthnURL:         os.Getenv("CONJUR_AUTHN_URL"),
+		Version:          version,
+		tokenFile:        os.Getenv("CONJUR_AUTHN_TOKEN_FILE"),
+		clientFactory:    clientFactory,
+		k8sTokenFile:     authenticatorTokenFile,
+		newAuthenticator: newDefaultAuthenticator,
+		refresh:          refreshOptions{newBackOff: newDefaultBackOff},
+		closeTimeout:     defaultCloseTimeout,
 	}
 	if provider.clientFactory == nil {
 		provider.clientFactory = provider.newClient
@@ -238,7 +231,7 @@ func newProvider(
 	case authnModeTokenFile:
 		log.Printf("Info: Conjur provider using access token-based authentication")
 	case authnModeK8s:
-		log.Printf("Info: Conjur provider doing authentication to Conjur at endpoint %s", provider.AuthnURL)
+		log.Printf("Info: Conjur provider authenticating with endpoint %s", provider.AuthnURL)
 
 		// Load the authenticator config from the environment. This only
 		// validates the environment; logging in to Conjur happens on first use.
@@ -257,33 +250,55 @@ func newProvider(
 
 // selectAuthnMode returns the authentication mode of the highest-priority
 // signal present: API key, token file, K8s authenticator URL, then the
-// environment fallback.
+// environment fallback. Every other signal that is present is logged, by name,
+// as ignored.
 func selectAuthnMode(username, apiKey, tokenFile, authnURL string) authnMode {
+	var mode authnMode
 	switch {
 	case username != "" && apiKey != "":
-		if urlSupported(authnURL) {
-			log.Printf(
-				"WARN: Conjur provider found conflicting authentication settings: "+
-					"CONJUR_AUTHN_LOGIN/CONJUR_AUTHN_API_KEY and CONJUR_AUTHN_URL are both set; "+
-					"using '%s' authentication mode and ignoring CONJUR_AUTHN_URL",
-				authnModeAPIKey,
-			)
-		}
-		return authnModeAPIKey
+		mode = authnModeAPIKey
 	case tokenFile != "":
-		return authnModeTokenFile
+		mode = authnModeTokenFile
 	case urlSupported(authnURL):
-		return authnModeK8s
+		mode = authnModeK8s
 	default:
-		if authnURL != "" {
-			log.Printf(
-				"WARN: Conjur provider ignoring CONJUR_AUTHN_URL '%s': it must point at an "+
-					"authn-k8s or authn-jwt endpoint; using '%s' authentication mode",
-				authnURL, authnModeEnvironment,
-			)
-		}
-		return authnModeEnvironment
+		mode = authnModeEnvironment
 	}
+
+	if ignored := ignoredAuthnSettings(mode, username, apiKey, tokenFile, authnURL); len(ignored) > 0 {
+		log.Printf(
+			"WARN: Conjur provider using '%s' authentication mode; ignoring %s",
+			mode, strings.Join(ignored, ", "),
+		)
+	}
+	if mode == authnModeEnvironment && authnURL != "" {
+		log.Printf(
+			"WARN: Conjur provider ignoring CONJUR_AUTHN_URL '%s': it must point at an "+
+				"authn-k8s or authn-jwt endpoint; using '%s' authentication mode",
+			authnURL, mode,
+		)
+	}
+	return mode
+}
+
+// ignoredAuthnSettings returns the names of the authentication environment
+// variables that are set but not used by mode, in a fixed order. Values are
+// never returned, because they may be credentials. In the environment mode an
+// unusable CONJUR_AUTHN_URL is not returned, because selectAuthnMode logs it
+// separately.
+func ignoredAuthnSettings(mode authnMode, username, apiKey, tokenFile, authnURL string) []string {
+	var ignored []string
+	add := func(name, value string, used bool) {
+		if value != "" && !used {
+			ignored = append(ignored, name)
+		}
+	}
+
+	add("CONJUR_AUTHN_LOGIN", username, mode == authnModeAPIKey || mode == authnModeK8s)
+	add("CONJUR_AUTHN_API_KEY", apiKey, mode == authnModeAPIKey)
+	add("CONJUR_AUTHN_TOKEN_FILE", tokenFile, mode == authnModeTokenFile)
+	add("CONJUR_AUTHN_URL", authnURL, mode == authnModeK8s || mode == authnModeEnvironment)
+	return ignored
 }
 
 // GetName returns the name of the provider
@@ -326,44 +341,59 @@ func (p *Provider) GetValue(id string) ([]byte, error) {
 		return nil, err
 	}
 
+	variableID := normalizeVariableID(session.config.Account, id)
+	if err := p.authenticate(session); err != nil {
+		return nil, err
+	}
+	return p.fetch(session, variableID)
+}
+
+// normalizeVariableID expands id to the fully qualified account:kind:path form,
+// using the account and the variable kind for the parts it leaves out.
+func normalizeVariableID(account, id string) string {
 	tokens := strings.SplitN(id, ":", 3)
 	switch len(tokens) {
 	case 1:
-		tokens = []string{session.config.Account, "variable", tokens[0]}
+		tokens = []string{account, "variable", tokens[0]}
 	case 2:
-		tokens = []string{session.config.Account, tokens[0], tokens[1]}
+		tokens = []string{account, tokens[0], tokens[1]}
 	}
+	return strings.Join(tokens, ":")
+}
 
-	variableID := strings.Join(tokens, ":")
-	secret, err := p.retrieveSecret(session.client, variableID)
+// authenticate refreshes the access token of the session's client, if it needs
+// it, so that a failure to authenticate is told from a failure to retrieve the
+// variable by the call that failed, rather than guessed from the status of one
+// error. In the stored-session mode a rejection means the session expired or is
+// missing, which only `conjur login` fixes, so the client is discarded.
+func (p *Provider) authenticate(session conjurSession) error {
+	err := session.client.RefreshToken()
+	if err == nil {
+		return nil
+	}
+	if usesStoredSession(session.config) && isRefreshRejected(err) {
+		return p.rejectSession(session.client, err)
+	}
+	log.Printf("WARN: Conjur provider could not refresh its access token: %s", err)
+	return newRefreshError(p.mode, err)
+}
+
+// fetch retrieves the variable with the access token authenticate refreshed. A
+// 401 here means that token was rejected after it was issued, e.g. it was revoked.
+// It takes no lock: the SDK re-reads the token file whenever it has changed, and
+// the broker always writes that file atomically (see newDefaultAuthenticator), so
+// the read never sees a partial write. A request is never blocked by a refresh,
+// and a refresh never waits for a request.
+func (p *Provider) fetch(session conjurSession, variableID string) ([]byte, error) {
+	secret, err := session.client.RetrieveSecret(variableID)
 	if err == nil {
 		return secret, nil
 	}
-	if usesStoredSession(session.config) && (isSessionRejected(err) || p.refreshRejected(session.client, err)) {
+	if usesStoredSession(session.config) && isSessionRejected(err) {
 		return nil, p.rejectSession(session.client, err)
 	}
 	log.Printf("WARN: Conjur provider could not retrieve variable '%s': %s", variableID, err)
 	return nil, newRetrieveError(p.mode, err)
-}
-
-// retrieveSecret retrieves a secret with client. It takes no lock: the SDK
-// re-reads the token file whenever it has changed, and the broker always
-// writes that file atomically (see newDefaultAuthenticator), so the read never
-// sees a partial write. A request is never blocked by a refresh, and a refresh
-// never waits for a request.
-func (p *Provider) retrieveSecret(client ConjurClient, variableID string) ([]byte, error) {
-	return client.RetrieveSecret(variableID)
-}
-
-// refreshRejected reports whether err, from retrieving a secret, is a 400 caused
-// by Conjur rejecting the refresh of an expired stored session. RetrieveSecret
-// refreshes the access token first and reports a failed refresh like any other
-// error, and the 400 can't be told from a bad request by its status. Refreshing
-// again attributes it: it fails the same way for an expired session, and
-// succeeds, or fails otherwise, for a bad request. It is only done after a 400,
-// so a successful request reads the stored session once.
-func (p *Provider) refreshRejected(client ConjurClient, err error) bool {
-	return isBadRequest(err) && isRefreshRejected(client.RefreshToken())
 }
 
 // rejectSession handles a stored session that Conjur rejected after the client
@@ -460,21 +490,19 @@ func (p *Provider) newConjurClient() (ConjurClient, error) {
 // loadConfig loads the Conjur configuration with read-only credential storage,
 // so that the provider can read credentials stored by `conjur login` but never
 // stores credentials or tokens. The SDK may still try to refresh an expired
-// stored session; the result is not stored. The storage mode is set before the
-// configuration is loaded because LoadConfig resolves it. Credential storage is
+// stored session; the result is not stored. Credential storage is
 // disabled unless a stored session is read, i.e. in the environment mode with no
 // token, certificate or JWT authentication set, because the SDK creates an
 // empty ~/.netrc whenever it opens file storage, read-only or not.
 func (p *Provider) loadConfig() error {
 	path := conjurrcPath()
-	config, err := p.setStorageModeAndLoadConfig()
+	config, err := p.loadConfigFromSources()
 	if err != nil {
 		log.Printf("ERROR: Conjur provider could not load configuration: %s", err)
 		return classifyLoadError(err, path)
 	}
-	// The setter above only sets the SDK's default, which the environment can
-	// override. The mode set here on the loaded configuration is the one the
-	// client uses, so ReadOnly holds whatever CONJUR_CREDENTIAL_STORAGE_MODE
+	// The mode set here on the loaded configuration is the one the client
+	// uses, so ReadOnly holds regardless of what CONJUR_CREDENTIAL_STORAGE_MODE
 	// says. Where there is no storage to read, CredentialStorage below turns it
 	// off altogether.
 	config.CredentialStorageMode = conjurapi.CredentialStorageModeReadOnly
@@ -524,16 +552,9 @@ func usesStoredSession(config conjurapi.Config) bool {
 	return config.CredentialStorage != conjurapi.CredentialStorageNone
 }
 
-// storageModeMu serializes setting the SDK's default credential storage mode
-// and loading the configuration that reads it. The setter writes package-level
-// variables that LoadConfig reads, without a lock of its own, so Providers,
-// whose initMu is per Provider, must not interleave them.
-var storageModeMu sync.Mutex
-
-func (p *Provider) setStorageModeAndLoadConfig() (conjurapi.Config, error) {
-	storageModeMu.Lock()
-	defer storageModeMu.Unlock()
-	p.storageModeSetter(conjurapi.CredentialStorageModeReadOnly)
+// loadConfigFromSources loads the configuration with configLoader, which is
+// conjurapi.LoadConfig unless a test replaces it.
+func (p *Provider) loadConfigFromSources() (conjurapi.Config, error) {
 	if p.configLoader != nil {
 		return p.configLoader()
 	}

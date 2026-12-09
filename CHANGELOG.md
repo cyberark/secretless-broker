@@ -6,6 +6,24 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Changed
+- Nothing should go in this section, please add to the latest unreleased version
+  (and update the corresponding date), or add a new version.
+
+## [2.1.0] - 2026-11-13
+
+### Added
+- The Conjur provider now logs a single WARN naming every authentication
+  environment variable (`CONJUR_AUTHN_LOGIN`, `CONJUR_AUTHN_API_KEY`,
+  `CONJUR_AUTHN_TOKEN_FILE`, `CONJUR_AUTHN_URL`) that is set but not used by
+  the selected authentication mode. Previously only a conflict between the API
+  key and `CONJUR_AUTHN_URL` was reported. Values are never logged.
+- The release archives (all platforms) now include starter configuration templates
+  (`examples/homebrew/secretless.yml.example` and `.conjurrc.example`). The
+  Homebrew formula in `cyberark/homebrew-tools` installs them to
+  `share/secretless/` and provides the `brew services` launchd service
+  (CNJR-15668).
+
 ### Security
 - The http connector now redacts injected credential values from **response
   headers**, so a backend that reflects a credential (raw, base64, URL-safe
@@ -19,21 +37,19 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
   endpoints the agent needs. On by default; set
   `redactResponseHeaders: false` to disable it, in v2, v1 and CRD configs.
 - **Breaking:** The Conjur provider now rejects an Appliance or K8s Authentication
-  URL that does not use HTTPS (CNJR-15664). The scheme is read from the URL as
-  written and compared case-insensitively, so a URL such as `HTTP://host` cannot
-  pass as HTTPS when a certificate is configured.
+  URL that does not use HTTPS. CNJR-15664
 - The Conjur provider now reports broken or invalid configuration upon first
-  required Conjur request instead of at startup (CNJR-15664).
-- The http connector now sends generic client-facing errors (e.g. "upstream
+  required Conjur request instead of at startup. CNJR-15664
+- The HTTP connector now sends generic client-facing errors (e.g. "upstream
   connection failed") for credential retrieval, request preparation and
   upstream connection failures, instead of provider or internal error text.
   The original error is logged at ERROR. The database connectors still relay
   backend errors, because a client that reaches the broker already holds a
-  backend session (CNJR-13758).
+  backend session. CNJR-13758
 - The `CredentialFetchError` messages no longer include the Conjur variable
   ID, the Conjur login or the appliance URL. The code, provider, service name
   and remediation hint are unchanged, and the identifiers are still logged by
-  the broker (CNJR-13758).
+  the broker. CNJR-13758
 - Updated Go toolchain to 1.27.3 to address critical security vulnerability,
   resolving CVE-2026-94448, CVE-2026-97030, CVE-2026-78659, CVE-2026-56857,
   CVE-2026-56866, CVE-2026-97031, CVE-2026-94440, CVE-2026-78667, CVE-2026-78660,
@@ -43,31 +59,22 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
   CVE-2026-78660, CVE-2026-78669, CVE-2026-78663, CVE-2026-97032 (HTTP/2 server
   memory exhaustion, malformed framing, flow control, and HPACK encoder race).
 
-### Added
-- The release archives (all platforms) now include starter configuration templates
-  (`examples/homebrew/secretless.yml.example` and `.conjurrc.example`). The
-  Homebrew formula in `cyberark/homebrew-tools` installs them to
-  `share/secretless/` and provides the `brew services` launchd service
-  (CNJR-15668).
-
 ### Changed
-- Nothing should go in this section, please add to the latest unreleased version
-  (and update the corresponding date), or add a new version.
 - The Conjur provider's Kubernetes in-process mode now writes the access token
   file atomically (temp file + rename), so requests never read a partially
   written token. This requires a writable token directory and a token file that
   is not a single-file mount (e.g. a `subPath`); otherwise authentication fails
-  with `CAKC084` (CNJR-15661).
+  with `CAKC084`. CNJR-15661
 - Updated the Go toolchain to 1.27.4, which the latest `conjur-authn-k8s-client`
   requires. The gosec scan pins the same version.
 
 ## [2.0.1] - 2026-10-21
 
 ### Security
-- Fixed remote unauthenticated denial-of-service via crafted MySQL server handshake
-  (CNJR-15510): added bounds checks in `UnpackHandshakeV10`, `GetPacketType`,
+- Fixed remote unauthenticated denial-of-service via crafted MySQL server
+  handshake - added bounds checks in `UnpackHandshakeV10`, `GetPacketType`,
   `UnpackErrResponse`, and `UnpackAuthRequestPubKeyResponse`; added panic recovery
-  in the TCP proxy connection goroutine.
+  in the TCP proxy connection goroutine. CNJR-15510
 
 ## [2.0.0] - 2026-07-15
 

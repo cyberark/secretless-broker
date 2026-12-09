@@ -88,40 +88,16 @@ func (m *mockConjurClient) Authenticate(loginPair authn.LoginPair) ([]byte, erro
 	return []byte("token"), nil
 }
 
-// callOrder records the order in which the provider calls its injected
-// dependencies.
-type callOrder struct {
-	mu    sync.Mutex
-	calls []string
-}
-
-func (o *callOrder) add(call string) {
-	if o == nil {
-		return
-	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.calls = append(o.calls, call)
-}
-
-func (o *callOrder) get() []string {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	return append([]string(nil), o.calls...)
-}
-
 type mockClientFactory struct {
 	calls         atomic.Int32
 	failFirstCall bool
 	// client is returned instead of a new mockConjurClient when set.
 	client       ConjurClient
-	order        *callOrder
 	gotConfig    conjurapi.Config
 	gotTelemetry []conjurapi.Telemetry
 }
 
 func (f *mockClientFactory) newClient(config conjurapi.Config, telemetry ...conjurapi.Telemetry) (ConjurClient, error) {
-	f.order.add("ClientFactory")
 	if f.calls.Add(1) == 1 && f.failFirstCall {
 		return nil, errors.New("conjur unreachable")
 	}
@@ -131,23 +107,6 @@ func (f *mockClientFactory) newClient(config conjurapi.Config, telemetry ...conj
 		return f.client, nil
 	}
 	return &mockConjurClient{}, nil
-}
-
-type mockStorageModeSetter struct {
-	calls atomic.Int32
-	order *callOrder
-	// onSet, when set, runs on each call.
-	onSet func()
-	mode  conjurapi.CredentialStorageMode
-}
-
-func (s *mockStorageModeSetter) set(mode conjurapi.CredentialStorageMode) {
-	s.order.add(fmt.Sprintf("StorageModeSetter(%s)", mode))
-	s.calls.Add(1)
-	s.mode = mode
-	if s.onSet != nil {
-		s.onSet()
-	}
 }
 
 // setTestEnv isolates the test from the developer's Conjur configuration and
@@ -209,7 +168,6 @@ func newAPIKeyProvider(t *testing.T, factory *mockClientFactory) *Provider {
 	provider, err := newProvider(
 		plugin_v1.ProviderOptions{Name: "conjur"},
 		factory.newClient,
-		(&mockStorageModeSetter{}).set,
 	)
 	require.NoError(t, err)
 	return provider
@@ -231,7 +189,6 @@ func newAPIKeyProviderWithClient(t *testing.T, client ConjurClient, env map[stri
 	provider, err := newProvider(
 		plugin_v1.ProviderOptions{Name: "conjur"},
 		(&mockClientFactory{client: client}).newClient,
-		(&mockStorageModeSetter{}).set,
 	)
 	require.NoError(t, err)
 	return provider
@@ -262,9 +219,9 @@ func TestProviderFactory(t *testing.T) {
 		description  string
 		env          map[string]string
 		expectedMode authnMode
-		// expectedWarn lists the substrings of the single expected WARN line;
-		// nil means no WARN.
-		expectedWarn []string
+		// expectedWarns lists, for each expected WARN line, the substrings it
+		// must contain; nil means no WARN.
+		expectedWarns [][]string
 	}{
 		{
 			description: "CT-01 API key selects P1",
@@ -295,8 +252,8 @@ func TestProviderFactory(t *testing.T) {
 				"CONJUR_AUTHN_API_KEY": "api-key",
 				"CONJUR_AUTHN_URL":     server.URL + "/authn-k8s/test",
 			},
-			expectedMode: authnModeAPIKey,
-			expectedWarn: []string{"CONJUR_AUTHN_LOGIN", "CONJUR_AUTHN_API_KEY", "CONJUR_AUTHN_URL", "'api-key'"},
+			expectedMode:  authnModeAPIKey,
+			expectedWarns: [][]string{{"'api-key'", "ignoring CONJUR_AUTHN_URL"}},
 		},
 		{
 			description:  "authn-jwt URL selects P3",
@@ -304,23 +261,85 @@ func TestProviderFactory(t *testing.T) {
 			expectedMode: authnModeK8s,
 		},
 		{
-			description:  "login without API key selects P4",
-			env:          map[string]string{"CONJUR_AUTHN_LOGIN": "admin"},
-			expectedMode: authnModeEnvironment,
+			description:   "login without API key selects P4 and warns",
+			env:           map[string]string{"CONJUR_AUTHN_LOGIN": "admin"},
+			expectedMode:  authnModeEnvironment,
+			expectedWarns: [][]string{{"'environment'", "ignoring CONJUR_AUTHN_LOGIN"}},
 		},
 		{
-			description: "token file and authn-k8s URL selects P2 without warning",
+			description:   "API key without login selects P4 and warns",
+			env:           map[string]string{"CONJUR_AUTHN_API_KEY": "api-key"},
+			expectedMode:  authnModeEnvironment,
+			expectedWarns: [][]string{{"'environment'", "ignoring CONJUR_AUTHN_API_KEY"}},
+		},
+		{
+			description: "token file and authn-k8s URL selects P2 and warns",
 			env: map[string]string{
 				"CONJUR_AUTHN_TOKEN_FILE": "/run/conjur/token",
 				"CONJUR_AUTHN_URL":        server.URL + "/authn-k8s/test",
 			},
-			expectedMode: authnModeTokenFile,
+			expectedMode:  authnModeTokenFile,
+			expectedWarns: [][]string{{"'token-file'", "ignoring CONJUR_AUTHN_URL"}},
+		},
+		{
+			description: "API key and token file selects P1 and warns",
+			env: map[string]string{
+				"CONJUR_AUTHN_LOGIN":      "admin",
+				"CONJUR_AUTHN_API_KEY":    "api-key",
+				"CONJUR_AUTHN_TOKEN_FILE": "/run/conjur/token",
+			},
+			expectedMode:  authnModeAPIKey,
+			expectedWarns: [][]string{{"'api-key'", "ignoring CONJUR_AUTHN_TOKEN_FILE"}},
+		},
+		{
+			description: "API key, token file and authn-k8s URL selects P1 and warns once",
+			env: map[string]string{
+				"CONJUR_AUTHN_LOGIN":      "admin",
+				"CONJUR_AUTHN_API_KEY":    "api-key",
+				"CONJUR_AUTHN_TOKEN_FILE": "/run/conjur/token",
+				"CONJUR_AUTHN_URL":        server.URL + "/authn-k8s/test",
+			},
+			expectedMode:  authnModeAPIKey,
+			expectedWarns: [][]string{{"'api-key'", "ignoring CONJUR_AUTHN_TOKEN_FILE, CONJUR_AUTHN_URL"}},
+		},
+		{
+			description: "token file and login selects P2 and warns",
+			env: map[string]string{
+				"CONJUR_AUTHN_TOKEN_FILE": "/run/conjur/token",
+				"CONJUR_AUTHN_LOGIN":      "admin",
+			},
+			expectedMode:  authnModeTokenFile,
+			expectedWarns: [][]string{{"'token-file'", "ignoring CONJUR_AUTHN_LOGIN"}},
 		},
 		{
 			description:  "unsupported authn URL selects P4 and warns",
 			env:          map[string]string{"CONJUR_AUTHN_URL": "https://conjur/authn-k8/test"},
 			expectedMode: authnModeEnvironment,
-			expectedWarn: []string{"CONJUR_AUTHN_URL 'https://conjur/authn-k8/test'", "authn-k8s or authn-jwt", "'environment'"},
+			expectedWarns: [][]string{
+				{"CONJUR_AUTHN_URL 'https://conjur/authn-k8/test'", "authn-k8s or authn-jwt", "'environment'"},
+			},
+		},
+		{
+			description: "unsupported authn URL and login selects P4 and warns twice",
+			env: map[string]string{
+				"CONJUR_AUTHN_URL":   "https://conjur/authn-k8/test",
+				"CONJUR_AUTHN_LOGIN": "admin",
+			},
+			expectedMode: authnModeEnvironment,
+			expectedWarns: [][]string{
+				{"'environment'", "ignoring CONJUR_AUTHN_LOGIN"},
+				{"CONJUR_AUTHN_URL 'https://conjur/authn-k8/test'", "authn-k8s or authn-jwt"},
+			},
+		},
+		{
+			description: "API key and unsupported authn URL selects P1 and warns",
+			env: map[string]string{
+				"CONJUR_AUTHN_LOGIN":   "admin",
+				"CONJUR_AUTHN_API_KEY": "api-key",
+				"CONJUR_AUTHN_URL":     "https://conjur/authn-k8/test",
+			},
+			expectedMode:  authnModeAPIKey,
+			expectedWarns: [][]string{{"'api-key'", "ignoring CONJUR_AUTHN_URL"}},
 		},
 	}
 
@@ -329,18 +348,15 @@ func TestProviderFactory(t *testing.T) {
 			setTLSTestEnv(t, server, tc.env)
 			logs := captureLog(t)
 			factory := &mockClientFactory{}
-			setter := &mockStorageModeSetter{}
 
 			provider, err := newProvider(
 				plugin_v1.ProviderOptions{Name: "conjur"},
 				factory.newClient,
-				setter.set,
 			)
 
 			require.NoError(t, err)
 			assert.Equal(t, tc.expectedMode, provider.mode)
 			assert.Zero(t, factory.calls.Load(), "ClientFactory must not be called at factory time")
-			assert.Zero(t, setter.calls.Load(), "StorageModeSetter must not be called at factory time")
 			assert.Empty(t, provider.Config.ApplianceURL, "the configuration must not be loaded at factory time")
 			assert.Zero(t, requests.Load(), "ProviderFactory must not make network calls")
 			assert.Nil(t, provider.Conjur)
@@ -351,22 +367,75 @@ func TestProviderFactory(t *testing.T) {
 			expectedInfo := map[authnMode]string{
 				authnModeAPIKey:      "Info: Conjur provider using API key-based authentication",
 				authnModeTokenFile:   "Info: Conjur provider using access token-based authentication",
-				authnModeK8s:         "Info: Conjur provider doing authentication to Conjur at endpoint " + tc.env["CONJUR_AUTHN_URL"],
+				authnModeK8s:         "Info: Conjur provider authenticating with endpoint " + tc.env["CONJUR_AUTHN_URL"],
 				authnModeEnvironment: "Info: Conjur provider using environment-based authentication",
 			}[tc.expectedMode]
 			require.NotEmpty(t, expectedInfo, "no INFO line expected for mode %v", tc.expectedMode)
 			assert.Contains(t, logs.String(), expectedInfo)
 
-			if tc.expectedWarn == nil {
+			if tc.expectedWarns == nil {
 				assert.NotContains(t, logs.String(), "WARN")
 				return
 			}
-			assert.Equal(t, 1, strings.Count(logs.String(), "WARN:"))
-			for _, substring := range tc.expectedWarn {
-				assert.Contains(t, logs.String(), substring)
+			var warns []string
+			for _, line := range strings.Split(logs.String(), "\n") {
+				if strings.Contains(line, "WARN:") {
+					warns = append(warns, line)
+				}
+			}
+			require.Len(t, warns, len(tc.expectedWarns))
+			for i, substrings := range tc.expectedWarns {
+				for _, substring := range substrings {
+					assert.Contains(t, warns[i], substring)
+				}
 			}
 		})
 	}
+}
+
+func TestIgnoredAuthnSettings(t *testing.T) {
+	const (
+		login  = "CONJUR_AUTHN_LOGIN"
+		key    = "CONJUR_AUTHN_API_KEY"
+		file   = "CONJUR_AUTHN_TOKEN_FILE"
+		urlVar = "CONJUR_AUTHN_URL"
+	)
+	k8sURL := "https://conjur/authn-k8s/test"
+
+	testCases := []struct {
+		description                    string
+		mode                           authnMode
+		username, apiKey, tokenFile, u string
+		expected                       []string
+	}{
+		{"api-key, nothing else set", authnModeAPIKey, "admin", "k", "", "", nil},
+		{"api-key ignores token file and URL", authnModeAPIKey, "admin", "k", "/t", k8sURL, []string{file, urlVar}},
+		{"api-key ignores unsupported URL", authnModeAPIKey, "admin", "k", "", "https://x", []string{urlVar}},
+		{"token-file, nothing else set", authnModeTokenFile, "", "", "/t", "", nil},
+		{"token-file ignores login, key and URL", authnModeTokenFile, "admin", "k", "/t", k8sURL, []string{login, key, urlVar}},
+		{"k8s uses login and URL", authnModeK8s, "host/x", "", "", k8sURL, nil},
+		{"k8s ignores API key", authnModeK8s, "host/x", "k", "", k8sURL, []string{key}},
+		{"environment, nothing set", authnModeEnvironment, "", "", "", "", nil},
+		{"environment ignores lone login", authnModeEnvironment, "admin", "", "", "", []string{login}},
+		{"environment ignores lone API key", authnModeEnvironment, "", "k", "", "", []string{key}},
+		{"environment leaves URL to its own warning", authnModeEnvironment, "", "", "", "https://x", nil},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.description, func(t *testing.T) {
+			assert.Equal(t, tc.expected, ignoredAuthnSettings(tc.mode, tc.username, tc.apiKey, tc.tokenFile, tc.u))
+		})
+	}
+}
+
+func TestSelectAuthnMode_DoesNotLogCredentialValues(t *testing.T) {
+	logs := captureLog(t)
+
+	mode := selectAuthnMode("admin", "s3cr3t-api-key", "/run/conjur/token", "https://conjur/authn-k8s/test")
+
+	assert.Equal(t, authnModeAPIKey, mode)
+	assert.Contains(t, logs.String(), "ignoring CONJUR_AUTHN_TOKEN_FILE, CONJUR_AUTHN_URL")
+	assert.NotContains(t, logs.String(), "s3cr3t-api-key")
 }
 
 func TestProviderFactory_Defaults(t *testing.T) {
@@ -378,23 +447,15 @@ func TestProviderFactory_Defaults(t *testing.T) {
 	assert.Equal(t, "test", provider.GetName())
 	conjurProvider := provider.(*Provider)
 	assert.NotNil(t, conjurProvider.clientFactory)
-	assert.NotNil(t, conjurProvider.storageModeSetter)
 }
 
 func TestGetValues_LazyClientInit(t *testing.T) {
-	const urlAfterSetter = "https://after-setter.example.com"
 	setTestEnv(t, testApplianceURL, map[string]string{
 		"CONJUR_AUTHN_LOGIN":   "admin",
 		"CONJUR_AUTHN_API_KEY": "api-key",
 	})
-	order := &callOrder{}
-	factory := &mockClientFactory{order: order}
-	// LoadConfig reads CONJUR_APPLIANCE_URL, so it ran after the setter if the
-	// client gets the value the setter changed it to.
-	setter := &mockStorageModeSetter{order: order, onSet: func() {
-		t.Setenv("CONJUR_APPLIANCE_URL", urlAfterSetter)
-	}}
-	provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, factory.newClient, setter.set)
+	factory := &mockClientFactory{}
+	provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, factory.newClient)
 	require.NoError(t, err)
 
 	for _, description := range []string{
@@ -411,12 +472,7 @@ func TestGetValues_LazyClientInit(t *testing.T) {
 		})
 	}
 
-	assert.Equal(t, []string{
-		"StorageModeSetter(readonly)",
-		"ClientFactory",
-	}, order.get(), "the storage mode must be set only on first use")
-	assert.Equal(t, urlAfterSetter, factory.gotConfig.ApplianceURL,
-		"the storage mode must be set before LoadConfig")
+	assert.Equal(t, testApplianceURL, factory.gotConfig.ApplianceURL)
 	assert.Equal(t, "dev", factory.gotConfig.Account)
 	assert.Equal(t, conjurapi.CredentialStorageModeReadOnly, factory.gotConfig.CredentialStorageMode)
 	assert.Equal(t, conjurapi.CredentialStorageNone, factory.gotConfig.CredentialStorage)
@@ -577,13 +633,13 @@ func TestGetValues_RetrieveErrors(t *testing.T) {
 			description:      "403 forbidden",
 			err:              &response.ConjurError{Code: http.StatusForbidden, Message: "Forbidden"},
 			expectedCode:     providererrors.ErrRetrieveFailed,
-			messageSubstring: "execute privilege on it in Conjur policy",
+			messageSubstring: "granted execute privilege on the variable",
 		},
 		{
 			description:      "404 not found",
 			err:              conjurNotFoundError(),
 			expectedCode:     providererrors.ErrCredentialMissing,
-			messageSubstring: "secretless.yml",
+			messageSubstring: "variable path is correct",
 		},
 		{
 			description:      "404 without a Conjur error body",
@@ -654,7 +710,7 @@ func TestNewRetrieveError_HintMatchesMode(t *testing.T) {
 		unclassifiedHint string
 	}{
 		{mode: authnModeAPIKey, unauthorizedHint: "CONJUR_AUTHN_API_KEY", unclassifiedHint: "CONJUR_APPLIANCE_URL"},
-		{mode: authnModeTokenFile, unauthorizedHint: "CONJUR_AUTHN_TOKEN_FILE", unclassifiedHint: "CONJUR_AUTHN_TOKEN_FILE"},
+		{mode: authnModeTokenFile, unauthorizedHint: "CONJUR_AUTHN_TOKEN_FILE", unclassifiedHint: "CONJUR_APPLIANCE_URL"},
 		{mode: authnModeK8s, unauthorizedHint: "CONJUR_AUTHN_URL", unclassifiedHint: "CONJUR_APPLIANCE_URL"},
 		{mode: authnModeEnvironment, unauthorizedHint: "conjur login", unclassifiedHint: "CONJUR_APPLIANCE_URL"},
 	}
@@ -690,10 +746,10 @@ func TestGetValues_NotFoundMessageIsActionable(t *testing.T) {
 
 	require.NoError(t, err)
 	fetchErr := values["db-password"].Error
-	assertCredentialFetchError(t, fetchErr, providererrors.ErrCredentialMissing, "the Conjur variable was not found")
+	assertCredentialFetchError(t, fetchErr, providererrors.ErrCredentialMissing, "The Conjur variable was not found")
 	assertOpaque(t, fetchErr)
 	message := fetchErr.(*providererrors.CredentialFetchError).Message
-	assert.Contains(t, message, "secretless.yml")
+	assert.Contains(t, message, "variable path is correct")
 	assert.NotContains(t, strings.ToLower(message), "sdk")
 	assert.NotContains(t, message, "CONJ0", "Conjur server error text must not be exposed")
 	assert.NotContains(t, message, "/", "no file paths")
@@ -780,7 +836,6 @@ func TestGetValues_AccessToken(t *testing.T) {
 			provider, err := newProvider(
 				plugin_v1.ProviderOptions{Name: "conjur"},
 				factory.newClient,
-				(&mockStorageModeSetter{}).set,
 			)
 			require.NoError(t, err)
 			require.Equal(t, tc.mode, provider.mode)
@@ -906,7 +961,7 @@ func TestGetValues_RealClient(t *testing.T) {
 			apiKey:           "api-key",
 			id:               "missing",
 			expectedCode:     providererrors.ErrCredentialMissing,
-			messageSubstring: "the Conjur variable was not found",
+			messageSubstring: "The Conjur variable was not found",
 		},
 		{
 			description:      "404 without a Conjur error body",
@@ -922,7 +977,7 @@ func TestGetValues_RealClient(t *testing.T) {
 			apiKey:           "api-key",
 			id:               "denied",
 			expectedCode:     providererrors.ErrRetrieveFailed,
-			messageSubstring: "denied access to the variable",
+			messageSubstring: "access was denied",
 		},
 		{
 			description:      "401 on login for a variable",
@@ -1047,29 +1102,24 @@ func TestGetValues_RealClient(t *testing.T) {
 // API key mode, an access token whose TTL elapses between requests is replaced
 // by logging in again, with no error reaching the caller.
 func TestGetValues_RealClient_ReauthenticatesAfterTokenExpiry(t *testing.T) {
-	// Each token was issued most of its lifetime ago, so the SDK refreshes it
-	// before the next request.
-	tokens := make([][]byte, 2)
-	for i := range tokens {
-		tokens[i] = accessTokenWithClaims(t, map[string]interface{}{
-			"sub": "admin",
-			"iat": time.Now().Add(-8 * time.Minute).Unix(),
-			"exp": time.Now().Add(time.Minute).Unix(),
-			"jti": i,
-		})
-	}
+	// Each token is issued when it is requested, with a lifetime short enough for
+	// the SDK to refresh it, at 85% of that, before the second request. A token
+	// that was already past that point when issued would be refreshed again by the
+	// request that follows the refresh.
+	const tokenLifetime = 2 * time.Second
 	var logins atomic.Int32
 	var mu sync.Mutex
 	usedTokens := map[string]bool{}
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/authn/dev/admin/authenticate":
-			login := int(logins.Add(1))
-			if login > len(tokens) {
-				w.WriteHeader(http.StatusInternalServerError)
-				return
-			}
-			w.Write(tokens[login-1])
+			now := time.Now()
+			w.Write(accessTokenWithClaims(t, map[string]interface{}{
+				"sub": "admin",
+				"iat": now.Unix(),
+				"exp": now.Add(tokenLifetime).Unix(),
+				"jti": int(logins.Add(1)),
+			}))
 		case "/secrets/dev/variable/db-password":
 			mu.Lock()
 			defer mu.Unlock()
@@ -1095,6 +1145,9 @@ func TestGetValues_RealClient_ReauthenticatesAfterTokenExpiry(t *testing.T) {
 	require.NoError(t, err)
 
 	testutils.CanProvide(provider, "db-password", "s3cr3t")(t)
+	assert.Equal(t, int32(1), logins.Load(), "a fresh token is not refreshed again by the retrieval")
+
+	time.Sleep(tokenLifetime)
 	testutils.CanProvide(provider, "db-password", "s3cr3t")(t)
 
 	assert.Equal(t, int32(2), logins.Load())
@@ -1105,7 +1158,7 @@ func TestProvider_LazyClientInit_ConfigInvalid(t *testing.T) {
 		setTestEnv(t, testApplianceURL, nil)
 		require.NoError(t, os.WriteFile(os.Getenv("CONJURRC"), []byte("appliance_url: [unclosed"), 0600))
 		factory := &mockClientFactory{}
-		provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, factory.newClient, (&mockStorageModeSetter{}).set)
+		provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, factory.newClient)
 		require.NoError(t, err)
 
 		_, err = provider.GetValue("db/password")
@@ -1137,7 +1190,6 @@ func TestProvider_GetValue_AccessTokenWithoutCredentials_NoInit(t *testing.T) {
 	provider, err := newProvider(
 		plugin_v1.ProviderOptions{Name: "conjur"},
 		factory.newClient,
-		(&mockStorageModeSetter{}).set,
 	)
 	require.NoError(t, err)
 
@@ -1439,10 +1491,9 @@ func Test_authenticateWithBackoff_RetriesFailure(t *testing.T) {
 	assert.Equal(t, 2, m.calls)
 }
 
-// CT-02 (P2 token file) and CT-04 (P4 environment): the storage mode is set
-// once, before the configuration is loaded, and only on the first use.
-func TestProvider_LazyClientInit_ReadOnlyStorageBeforeLoadConfig(t *testing.T) {
-	const urlAfterSetter = "https://after-setter.example.com"
+// CT-02 (P2 token file) and CT-04 (P4 environment): the configuration is
+// loaded read-only once, on the first use.
+func TestProvider_LazyClientInit_ReadOnlyStorageOnFirstUse(t *testing.T) {
 	testCases := []struct {
 		description     string
 		env             map[string]string
@@ -1459,13 +1510,10 @@ func TestProvider_LazyClientInit_ReadOnlyStorageBeforeLoadConfig(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.description, func(t *testing.T) {
 			setTestEnv(t, testApplianceURL, tc.env)
-			// LoadConfig reads CONJUR_APPLIANCE_URL, so it ran after the setter if
-			// it sees the value the setter changed it to.
-			setter := &mockStorageModeSetter{onSet: func() { t.Setenv("CONJUR_APPLIANCE_URL", urlAfterSetter) }}
 			factory := &mockClientFactory{}
-			provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, factory.newClient, setter.set)
+			provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, factory.newClient)
 			require.NoError(t, err)
-			assert.Equal(t, int32(0), setter.calls.Load(), "nothing is configured before the first use")
+			assert.Equal(t, int32(0), factory.calls.Load(), "nothing is configured before the first use")
 
 			// The provider captures the token file path now, and newClient passes
 			// it on, whatever the environment says by the first use. The client
@@ -1482,79 +1530,12 @@ func TestProvider_LazyClientInit_ReadOnlyStorageBeforeLoadConfig(t *testing.T) {
 				require.NoError(t, err)
 			}
 
-			assert.Equal(t, int32(1), setter.calls.Load())
-			assert.Equal(t, conjurapi.CredentialStorageModeReadOnly, setter.mode)
-			assert.Equal(t, urlAfterSetter, factory.gotConfig.ApplianceURL)
+			assert.Equal(t, int32(1), factory.calls.Load())
+			assert.Equal(t, testApplianceURL, factory.gotConfig.ApplianceURL)
 			assert.Equal(t, conjurapi.CredentialStorageModeReadOnly, factory.gotConfig.CredentialStorageMode)
 			assert.Equal(t, tc.storageDisabled, factory.gotConfig.CredentialStorage == conjurapi.CredentialStorageNone)
 		})
 	}
-}
-
-// The SDK's storage mode setter writes package-level variables that LoadConfig
-// reads, without a lock, so Providers that load their configuration at the same
-// time must not interleave the two. Each setter here changes what LoadConfig
-// reads, then waits, so an interleaved Provider would load another's value.
-func TestProvider_loadConfig_SerializedAcrossProviders(t *testing.T) {
-	const providers = 4
-	setTestEnv(t, testApplianceURL, nil)
-
-	urls := make([]string, providers)
-	configs := make([]*Provider, providers)
-	for i := range configs {
-		url := fmt.Sprintf("https://conjur-%d.example.com", i)
-		urls[i] = url
-		setter := func(conjurapi.CredentialStorageMode) {
-			os.Setenv("CONJUR_APPLIANCE_URL", url)
-			time.Sleep(20 * time.Millisecond)
-		}
-		configs[i] = &Provider{mode: authnModeEnvironment, storageModeSetter: setter}
-	}
-
-	var wg sync.WaitGroup
-	for _, provider := range configs {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			assert.NoError(t, provider.loadConfig())
-		}()
-	}
-	wg.Wait()
-
-	for i, provider := range configs {
-		assert.Equal(t, urls[i], provider.Config.ApplianceURL, "provider %d loaded another provider's configuration", i)
-	}
-}
-
-// The test above fakes the setter. This one uses the SDK's, which writes the
-// default storage mode to package-level variables that LoadConfig reads, with
-// no lock of its own. The race detector reports providers that load their
-// configuration at the same time unless the pair is serialized (FF-7).
-func TestProvider_setStorageModeAndLoadConfig_RealSDKSerializedAcrossProviders(t *testing.T) {
-	const providers, loads = 8, 25
-	setTestEnv(t, testApplianceURL, nil)
-	t.Setenv("CONJUR_CREDENTIAL_STORAGE_MODE", "")
-	require.NoError(t, os.Unsetenv("CONJUR_CREDENTIAL_STORAGE_MODE"))
-	// The SDK default is a package-level variable: put it back to the SDK's own
-	// default, read-write.
-	t.Cleanup(func() { conjurapi.WithDefaultCredentialStorageMode(conjurapi.CredentialStorageModeReadWrite) })
-
-	var wg sync.WaitGroup
-	for i := 0; i < providers; i++ {
-		provider := &Provider{storageModeSetter: conjurapi.WithDefaultCredentialStorageMode}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < loads; j++ {
-				config, err := provider.setStorageModeAndLoadConfig()
-				// require must not be called off the test goroutine.
-				if assert.NoError(t, err) {
-					assert.Equal(t, conjurapi.CredentialStorageModeReadOnly, config.CredentialStorageMode)
-				}
-			}
-		}()
-	}
-	wg.Wait()
 }
 
 // LoadConfig doesn't fail for a missing ~/.conjurrc, so an incomplete
@@ -1581,7 +1562,7 @@ func TestProvider_EnvironmentMode_IncompleteConfiguration_IsConfigInvalid(t *tes
 			t.Setenv("HOME", t.TempDir())
 			logs := captureLog(t)
 			factory := &mockClientFactory{}
-			provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, factory.newClient, (&mockStorageModeSetter{}).set)
+			provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, factory.newClient)
 			require.NoError(t, err)
 
 			_, err = provider.GetValue("db/password")
@@ -1601,7 +1582,7 @@ func TestProvider_loadConfig_ReadOnlyWhateverTheEnvironmentSays(t *testing.T) {
 	for _, mode := range []authnMode{authnModeAPIKey, authnModeTokenFile, authnModeK8s, authnModeEnvironment} {
 		t.Run(string(mode), func(t *testing.T) {
 			setTestEnv(t, testApplianceURL, map[string]string{"CONJUR_CREDENTIAL_STORAGE_MODE": string(conjurapi.CredentialStorageModeReadWrite)})
-			provider := &Provider{mode: mode, storageModeSetter: (&mockStorageModeSetter{}).set}
+			provider := &Provider{mode: mode}
 
 			require.NoError(t, provider.loadConfig())
 
@@ -1617,7 +1598,7 @@ func TestProvider_loadConfig_DisablesCredentialStorageOutsideEnvironmentMode(t *
 	for _, mode := range []authnMode{authnModeAPIKey, authnModeTokenFile, authnModeK8s, authnModeEnvironment} {
 		t.Run(string(mode), func(t *testing.T) {
 			setTestEnv(t, testApplianceURL, nil)
-			provider := &Provider{mode: mode, storageModeSetter: (&mockStorageModeSetter{}).set}
+			provider := &Provider{mode: mode}
 
 			require.NoError(t, provider.loadConfig())
 
@@ -1726,7 +1707,7 @@ func TestReadsStoredCredentials(t *testing.T) {
 func TestProvider_EnvironmentMode_NoSession_RecoversAfterLogin(t *testing.T) {
 	setTestEnv(t, testApplianceURL, nil)
 	factory := &mockClientFactory{failFirstCall: true}
-	provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, factory.newClient, (&mockStorageModeSetter{}).set)
+	provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, factory.newClient)
 	require.NoError(t, err)
 
 	values, err := provider.GetValues("db/password")
@@ -1786,14 +1767,15 @@ func newEnvironmentModeProvider(t *testing.T, client *mockConjurClient) (*Provid
 	t.Helper()
 	setTestEnv(t, testApplianceURL, nil)
 	factory := &mockClientFactory{client: client}
-	provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, factory.newClient, (&mockStorageModeSetter{}).set)
+	provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, factory.newClient)
 	require.NoError(t, err)
 	return provider, factory
 }
 
-// The provider holds no credentials in the environment mode, makes no login or
-// refresh of its own, and reuses one client, so authentication is left to the
-// SDK.
+// The provider holds no credentials in the environment mode, makes no login of
+// its own, and reuses one client, so authentication is left to the SDK. It asks
+// the SDK to refresh the token before each request, so a refresh failure is told
+// from a retrieval failure; the SDK decides how to authenticate.
 func TestProvider_EnvironmentMode_LeavesAuthenticationToTheSDK(t *testing.T) {
 	client := &mockConjurClient{}
 	provider, factory := newEnvironmentModeProvider(t, client)
@@ -1817,21 +1799,20 @@ func TestProvider_EnvironmentMode_LeavesAuthenticationToTheSDK(t *testing.T) {
 	loginPairs, refreshCalls := client.loginPairs, client.refreshCalls
 	client.mu.Unlock()
 	assert.Empty(t, loginPairs, "the provider must not log in; the SDK does")
-	assert.Zero(t, refreshCalls, "the provider must not refresh the token; the SDK does")
+	assert.Equal(t, 2, refreshCalls, "the SDK refreshes the token once before each request")
 }
 
-// RetrieveSecret reports a failed refresh of an expired stored OIDC session as a
-// 400, which can't be told from a bad request by its status. The refresh is
-// attempted again after a 400, and when Conjur rejects that too, the 400 was
-// about the session.
+// Conjur rejects the refresh of an expired stored OIDC session with 401 or, because
+// the SDK then replays an empty authorization code, 400. The token is refreshed
+// before the variable is requested, so a rejection is about the session whatever
+// its status, and the variable is never requested.
 func TestProvider_EnvironmentMode_FailedTokenRefresh_RecoversAfterLogin(t *testing.T) {
-	refreshErr := &response.ConjurError{Code: http.StatusBadRequest, Message: "Bad Request"}
 	for _, rejection := range []*response.ConjurError{
-		refreshErr,
+		{Code: http.StatusBadRequest, Message: "Bad Request"},
 		{Code: http.StatusUnauthorized, Message: "Unauthorized"},
 	} {
 		t.Run(fmt.Sprintf("refresh answered %d", rejection.Code), func(t *testing.T) {
-			client := &mockConjurClient{retrieveErrs: []error{refreshErr}, refreshErrs: []error{rejection}}
+			client := &mockConjurClient{refreshErrs: []error{rejection}}
 			provider, factory := newEnvironmentModeProvider(t, client)
 
 			_, err := provider.GetValue("db/password")
@@ -1839,6 +1820,7 @@ func TestProvider_EnvironmentMode_FailedTokenRefresh_RecoversAfterLogin(t *testi
 			assertCredentialFetchError(t, err, providererrors.ErrAuthFailed, "run `conjur login`")
 			assert.NotContains(t, err.Error(), "Bad Request", "the SDK error must not cross the provider boundary")
 			assert.Equal(t, 1, client.refreshCalls)
+			assert.Empty(t, client.variableIDs, "the variable is not requested without an access token")
 
 			// The next request constructs a client again and succeeds.
 			value, err := provider.GetValue("db/password")
@@ -1850,35 +1832,43 @@ func TestProvider_EnvironmentMode_FailedTokenRefresh_RecoversAfterLogin(t *testi
 	}
 }
 
-// A 400 the refresh doesn't explain isn't about the session, so it is returned as
-// it is, and the client is kept: the refresh succeeds, so the request was bad, or
-// it fails for a reason that says nothing about the session (Conjur unreachable
-// or answering 5xx, a failure inside the SDK).
-func TestProvider_EnvironmentMode_BadRequest_NotMappedToSession(t *testing.T) {
+// A refresh that fails for a reason that says nothing about the session (Conjur
+// unreachable or answering 5xx, a failure inside the SDK) is reported as such and
+// the client is kept.
+func TestProvider_EnvironmentMode_FailedTokenRefresh_NotMappedToSession(t *testing.T) {
 	testCases := []struct {
-		description string
-		refreshErr  error
+		description      string
+		refreshErr       error
+		expectedCode     providererrors.CredentialFetchCode
+		messageSubstring string
 	}{
-		{"refresh succeeds", nil},
-		{"refresh cannot reach Conjur", &url.Error{Op: "Post", URL: testApplianceURL, Err: errors.New("connection refused")}},
-		{"refresh answered 503", &response.ConjurError{Code: http.StatusServiceUnavailable}},
-		{"refresh failed inside the SDK", errors.New("authenticator not initialized")},
+		{
+			"refresh cannot reach Conjur",
+			&url.Error{Op: "Post", URL: testApplianceURL, Err: errors.New("connection refused")},
+			providererrors.ErrRetrieveFailed, "could not connect to Conjur while authenticating",
+		},
+		{
+			"refresh answered 503",
+			&response.ConjurError{Code: http.StatusServiceUnavailable},
+			providererrors.ErrRetrieveFailed, "Conjur server is healthy",
+		},
+		{
+			"refresh failed inside the SDK",
+			errors.New("authenticator not initialized"),
+			providererrors.ErrRetrieveFailed, "unexpected response while authenticating",
+		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.description, func(t *testing.T) {
-			badRequest := &response.ConjurError{Code: http.StatusBadRequest, Message: "Bad Request"}
-			client := &mockConjurClient{retrieveErrs: []error{badRequest}}
-			if tc.refreshErr != nil {
-				client.refreshErrs = []error{tc.refreshErr}
-			}
+			client := &mockConjurClient{refreshErrs: []error{tc.refreshErr}}
 			provider, factory := newEnvironmentModeProvider(t, client)
 
 			_, err := provider.GetValue("db/password")
 
-			assertCredentialFetchError(t, err, providererrors.ErrRetrieveFailed, "unexpected response")
+			assertCredentialFetchError(t, err, tc.expectedCode, tc.messageSubstring)
 			assert.NotContains(t, err.Error(), "conjur login", "must not be reported as a session failure")
-			assert.Equal(t, 1, client.refreshCalls)
+			assert.Empty(t, client.variableIDs)
 
 			_, err = provider.GetValue("db/password")
 			require.NoError(t, err)
@@ -1887,9 +1877,77 @@ func TestProvider_EnvironmentMode_BadRequest_NotMappedToSession(t *testing.T) {
 	}
 }
 
-// A request that succeeds, or fails for a reason other than a 400, reads the
-// stored session once, in RetrieveSecret, rather than again to refresh it.
-func TestProvider_GetValue_RefreshesTokenOnlyAfterBadRequest(t *testing.T) {
+// A 400 from the variable request is about the request, not the session: the
+// token was refreshed first, so it is returned as it is, without refreshing the
+// token again to find out, and the client is kept.
+func TestProvider_EnvironmentMode_BadRequest_NotMappedToSession(t *testing.T) {
+	badRequest := &response.ConjurError{Code: http.StatusBadRequest, Message: "Bad Request"}
+	client := &mockConjurClient{retrieveErrs: []error{badRequest}}
+	provider, factory := newEnvironmentModeProvider(t, client)
+
+	_, err := provider.GetValue("db/password")
+
+	assertCredentialFetchError(t, err, providererrors.ErrRetrieveFailed, "unexpected response")
+	assert.NotContains(t, err.Error(), "conjur login", "must not be reported as a session failure")
+	assert.Equal(t, 1, client.refreshCalls, "the token is not refreshed again to diagnose the 400")
+
+	_, err = provider.GetValue("db/password")
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), factory.calls.Load(), "the client is kept")
+}
+
+// A refresh rejected outside the stored-session mode is a credential problem
+// with the hint of that mode; the client is kept, because it has no session to
+// replace.
+func TestProvider_GetValue_FailedTokenRefresh_HintMatchesMode(t *testing.T) {
+	testCases := []struct {
+		description string
+		env         map[string]string
+		hint        string
+	}{
+		{"P1", map[string]string{"CONJUR_AUTHN_LOGIN": "admin", "CONJUR_AUTHN_API_KEY": "api-key"}, "CONJUR_AUTHN_API_KEY"},
+		{"P2", map[string]string{"CONJUR_AUTHN_TOKEN_FILE": "/run/conjur/access-token"}, "CONJUR_AUTHN_TOKEN_FILE"},
+	}
+
+	for _, tc := range testCases {
+		for _, status := range []int{http.StatusUnauthorized, http.StatusBadRequest} {
+			t.Run(fmt.Sprintf("%s refresh answered %d", tc.description, status), func(t *testing.T) {
+				setTestEnv(t, testApplianceURL, tc.env)
+				client := &mockConjurClient{refreshErrs: []error{&response.ConjurError{Code: status}}}
+				factory := &mockClientFactory{client: client}
+				provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, factory.newClient)
+				require.NoError(t, err)
+
+				_, err = provider.GetValue("db/password")
+
+				assertCredentialFetchError(t, err, providererrors.ErrAuthFailed, tc.hint)
+				assert.Empty(t, client.variableIDs)
+				_, err = provider.GetValue("db/password")
+				require.NoError(t, err)
+				assert.Equal(t, int32(1), factory.calls.Load(), "the client is kept")
+			})
+		}
+	}
+}
+
+// The token-file mode reads the access token from the file, so a refresh that
+// fails outside HTTP and the network failed to read or parse it.
+func TestProvider_TokenFileMode_UnreadableToken(t *testing.T) {
+	setTestEnv(t, testApplianceURL, map[string]string{"CONJUR_AUTHN_TOKEN_FILE": "/run/conjur/access-token"})
+	client := &mockConjurClient{refreshErrs: []error{errors.New("open /run/conjur/access-token: no such file")}}
+	provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, (&mockClientFactory{client: client}).newClient)
+	require.NoError(t, err)
+
+	_, err = provider.GetValue("db/password")
+
+	assertCredentialFetchError(t, err, providererrors.ErrRetrieveFailed, "CONJUR_AUTHN_TOKEN_FILE")
+	assert.NotContains(t, err.Error(), "no such file")
+	assert.Empty(t, client.variableIDs)
+}
+
+// Each request refreshes the access token once, before requesting the variable,
+// and never again to diagnose a failure.
+func TestProvider_GetValue_RefreshesTokenOncePerRequest(t *testing.T) {
 	testCases := []struct {
 		description string
 		env         map[string]string
@@ -1911,12 +1969,12 @@ func TestProvider_GetValue_RefreshesTokenOnlyAfterBadRequest(t *testing.T) {
 				client.retrieveErrs = []error{tc.retrieveErr}
 			}
 			factory := &mockClientFactory{client: client}
-			provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, factory.newClient, (&mockStorageModeSetter{}).set)
+			provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, factory.newClient)
 			require.NoError(t, err)
 
 			_, _ = provider.GetValue("db/password")
 
-			assert.Zero(t, client.refreshCalls)
+			assert.Equal(t, 1, client.refreshCalls)
 		})
 	}
 }
@@ -2041,7 +2099,7 @@ func TestProvider_EnvironmentMode_ValidStoredOIDCSession_VariableErrors_RealSDK(
 
 				wantMessage := map[int]string{
 					http.StatusBadRequest: "unexpected response",
-					http.StatusForbidden:  "denied access",
+					http.StatusForbidden:  "access was denied",
 				}[status]
 				assertCredentialFetchError(t, err, providererrors.ErrRetrieveFailed, wantMessage)
 				assert.NotContains(t, err.Error(), "conjur login", "must not be reported as a session failure")
@@ -2103,7 +2161,7 @@ func TestProvider_GetValue_ConfigInvalidInEveryMode(t *testing.T) {
 		t.Run(description, func(t *testing.T) {
 			setTestEnv(t, "", env)
 			factory := &mockClientFactory{}
-			provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, factory.newClient, (&mockStorageModeSetter{}).set)
+			provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, factory.newClient)
 			require.NoError(t, err)
 
 			_, err = provider.GetValue("db/password")
@@ -2138,7 +2196,7 @@ func TestProvider_GetValue_ConcurrentSessionRejections(t *testing.T) {
 	factory := func(conjurapi.Config, ...conjurapi.Telemetry) (ConjurClient, error) {
 		return &mockConjurClient{retrieveErrs: []error{rejection}}, nil
 	}
-	provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, factory, (&mockStorageModeSetter{}).set)
+	provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, factory)
 	require.NoError(t, err)
 
 	// require must not be called off the test goroutine, so the goroutines only
@@ -2172,29 +2230,6 @@ func TestProvider_GetValue_ConcurrentSessionRejections(t *testing.T) {
 	assert.Positive(t, provided.Load(), "a request must have succeeded on a replacement client")
 }
 
-// The default storage mode is a package-level variable in the SDK, so it is put
-// back to the SDK's own default, read-write, when the test is done.
-func TestProviderFactory_SetsSDKDefaultStorageModeReadOnly(t *testing.T) {
-	setTestEnv(t, testApplianceURL, nil)
-	t.Setenv("CONJUR_CREDENTIAL_STORAGE_MODE", "")
-	require.NoError(t, os.Unsetenv("CONJUR_CREDENTIAL_STORAGE_MODE"))
-	t.Cleanup(func() { conjurapi.WithDefaultCredentialStorageMode(conjurapi.CredentialStorageModeReadWrite) })
-	conjurapi.WithDefaultCredentialStorageMode(conjurapi.CredentialStorageModeReadWrite)
-
-	provider, err := ProviderFactory(plugin_v1.ProviderOptions{Name: "conjur"})
-	require.NoError(t, err)
-
-	// Before the first request nothing has set the default.
-	config, err := conjurapi.LoadConfig()
-	require.NoError(t, err)
-	assert.Equal(t, conjurapi.CredentialStorageModeReadWrite, config.CredentialStorageMode)
-
-	// This is the SDK's own resolution of the mode, before loadConfig overrides it.
-	config, err = provider.(*Provider).setStorageModeAndLoadConfig()
-	require.NoError(t, err)
-	assert.Equal(t, conjurapi.CredentialStorageModeReadOnly, config.CredentialStorageMode)
-}
-
 // Like the stored-session test above, but `conjur login` was never run: there
 // is an OIDC .conjurrc and no ~/.netrc entry.
 func TestProvider_EnvironmentMode_NoStoredOIDCSession_RealSDK(t *testing.T) {
@@ -2217,40 +2252,12 @@ func TestProvider_EnvironmentMode_NoStoredOIDCSession_RealSDK(t *testing.T) {
 	assert.Zero(t, requests.Load(), "no session means no request to Conjur")
 }
 
-// CT-12: the storage mode is set strictly before the configuration is loaded,
-// whatever mode the provider is in. Unlike the side-effect probe in
-// TestProvider_LazyClientInit_ReadOnlyStorageBeforeLoadConfig, this reads the
-// order from a call log that records the loader itself.
-func TestProvider_LazyClientInit_StorageModeSetStrictlyBeforeLoadConfig(t *testing.T) {
-	setTestEnv(t, testApplianceURL, nil)
-	order := &callOrder{}
-	setter := &mockStorageModeSetter{order: order}
-	factory := &mockClientFactory{order: order}
-	provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, factory.newClient, setter.set)
-	require.NoError(t, err)
-	provider.configLoader = func() (conjurapi.Config, error) {
-		order.add("LoadConfig")
-		return conjurapi.Config{ApplianceURL: testApplianceURL, Account: "dev"}, nil
-	}
-	assert.Empty(t, order.get(), "nothing is loaded before the first use")
-
-	for range 2 {
-		_, err = provider.GetValue("db/password")
-		require.NoError(t, err)
-	}
-
-	assert.Equal(t,
-		[]string{"StorageModeSetter(readonly)", "LoadConfig", "ClientFactory"},
-		order.get(),
-		"the setter runs once, then LoadConfig, then the client is built; the second call reuses the client")
-}
-
 func TestProvider_LazyClientInit_ConfigErrorsAreActionable(t *testing.T) {
 	newTestProvider := func(t *testing.T, applianceURL string, env map[string]string) (*Provider, *mockClientFactory) {
 		t.Helper()
 		setTestEnv(t, applianceURL, env)
 		factory := &mockClientFactory{}
-		provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, factory.newClient, (&mockStorageModeSetter{}).set)
+		provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, factory.newClient)
 		require.NoError(t, err)
 		return provider, factory
 	}
@@ -2377,7 +2384,7 @@ func TestProvider_LazyClientInit_AuthnURLMustUseHTTPS(t *testing.T) {
 		jwtTokenPath := filepath.Join(t.TempDir(), "jwt")
 		require.NoError(t, os.WriteFile(jwtTokenPath, []byte("jwt"), 0600))
 		t.Setenv("JWT_TOKEN_PATH", jwtTokenPath)
-		provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, (&mockClientFactory{}).newClient, (&mockStorageModeSetter{}).set)
+		provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, (&mockClientFactory{}).newClient)
 		require.NoError(t, err, "the broker still starts")
 		require.Equal(t, authnModeK8s, provider.mode)
 
@@ -2394,7 +2401,7 @@ func TestProvider_LazyClientInit_AuthnURLMustUseHTTPS(t *testing.T) {
 		env["CONJUR_AUTHN_LOGIN"] = "admin"
 		env["CONJUR_AUTHN_API_KEY"] = "api-key"
 		setTestEnv(t, testApplianceURL, env)
-		provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, (&mockClientFactory{}).newClient, (&mockStorageModeSetter{}).set)
+		provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, (&mockClientFactory{}).newClient)
 		require.NoError(t, err)
 		require.Equal(t, authnModeAPIKey, provider.mode)
 
@@ -2405,7 +2412,7 @@ func TestProvider_LazyClientInit_AuthnURLMustUseHTTPS(t *testing.T) {
 
 	t.Run("an http authn URL that is not an authn-k8s or authn-jwt endpoint is ignored by P4", func(t *testing.T) {
 		setTestEnv(t, testApplianceURL, map[string]string{"CONJUR_AUTHN_URL": "http://conjur.internal.example/other"})
-		provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, (&mockClientFactory{}).newClient, (&mockStorageModeSetter{}).set)
+		provider, err := newProvider(plugin_v1.ProviderOptions{Name: "conjur"}, (&mockClientFactory{}).newClient)
 		require.NoError(t, err)
 		require.Equal(t, authnModeEnvironment, provider.mode)
 

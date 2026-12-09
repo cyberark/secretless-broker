@@ -77,6 +77,21 @@ if (params.MODE == "PROMOTE") {
     signArtifacts patterns: ["${dockerImage}"]
     infrapool.agentPut from: "${dockerImage}*", to: "${assetDirectory}"
 
+    // Sign the release binaries and packages that users install: the darwin
+    // binaries, the release archives and the deb and rpm packages. The bare
+    // linux binary and SHA256SUMS.txt are not signed. signArtifacts routes
+    // each file by type: archives and rpms get a detached .sig next to them,
+    // while the darwin binaries and debs are replaced by their signed copy.
+    // Copy the whole directory back so both kinds reach assetDirectory.
+    // failOnNoFiles makes a pattern that matches nothing fail the promotion
+    // instead of silently signing nothing.
+    infrapool.agentGet from: "${assetDirectory}/", to: "./release-assets"
+    signArtifacts patterns: ["release-assets/secretless-broker_*_*.tar.gz"], failOnNoFiles: true
+    signArtifacts patterns: ["release-assets/secretless-broker-darwin_*"], failOnNoFiles: true
+    signArtifacts patterns: ["release-assets/*.deb"], failOnNoFiles: true
+    signArtifacts patterns: ["release-assets/*.rpm"], failOnNoFiles: true
+    infrapool.agentPut from: "./release-assets/*", to: "${assetDirectory}"
+
     // Ensure the working directory is a safe git directory for the subsequent
     // promotion operations after this block.
     sh 'git config --global --add safe.directory "$(pwd)"'

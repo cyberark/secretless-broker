@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.
   (CNJR-15668).
 
 ### Security
+- The release promotion now signs the darwin binaries, the release archives and
+  the deb and rpm packages. Each archive gets a detached `.sig` file next to
+  it. Before, only the Docker image archive was signed. The Linux binary and
+  `SHA256SUMS.txt` are not signed. CNJR-16590
 - The http connector now redacts injected credential values from **response
   headers**, so a backend that reflects a credential (raw, base64, URL-safe
   base64, either padded or unpadded, or percent-encoded) cannot deliver it to

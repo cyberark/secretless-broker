@@ -18,6 +18,7 @@ import (
 	"github.com/cyberark/conjur-api-go/conjurapi"
 
 	providererrors "github.com/cyberark/secretless-broker/internal/providers/errors"
+	"github.com/cyberark/secretless-broker/test/util/conjurtest"
 )
 
 // TestIT01_RetrieveSecretWithAPIKey tests that the provider returns the seeded
@@ -34,7 +35,7 @@ func TestIT01_RetrieveSecretWithAPIKey(t *testing.T) {
 
 	// Captured before the provider exists, so the logging of its construction
 	// is scanned too.
-	logs := captureLogs(t)
+	logs := conjurtest.CaptureLogs(t)
 	useHostIdentity(t, applianceURL)
 	provider := newConjurProvider(t)
 

@@ -1,0 +1,4 @@
+#!/bin/bash -e
+
+../../util/stop
+rm -rf conjur-tls-certs .env

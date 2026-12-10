@@ -6,19 +6,16 @@
 package main
 
 import (
-	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"regexp"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -32,45 +29,13 @@ import (
 	v2 "github.com/cyberark/secretless-broker/pkg/secretless/config/v2"
 	logapi "github.com/cyberark/secretless-broker/pkg/secretless/log"
 	"github.com/cyberark/secretless-broker/pkg/secretless/plugin/sharedobj"
+	"github.com/cyberark/secretless-broker/test/util/conjurtest"
 )
 
 // logSecret has characters that each encoding the test scans for changes
 // differently (space, quote, "&", "<", ">", "/" and "+"), so every form of it
 // is distinct. TestIT12_LogScrub checks that they are.
 const logSecret = `it12 a/b+c&d<e>"f`
-
-// syncBuffer is a bytes.Buffer that is safe to write from the broker's
-// goroutines while the test reads it.
-type syncBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuffer) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuffer) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
-// captureLogs sends the standard logger, which the Conjur provider writes to,
-// to the returned buffer, and restores it after the test.
-func captureLogs(t *testing.T) *syncBuffer {
-	t.Helper()
-
-	buf := &syncBuffer{}
-	prevWriter := log.Writer()
-	log.SetOutput(buf)
-	t.Cleanup(func() {
-		log.SetOutput(prevWriter)
-	})
-	return buf
-}
 
 // TestIT12_LogScrub tests that the value of a credential that was fetched
 // successfully appears nowhere in the log output: the provider's WARN, a failed
@@ -84,7 +49,7 @@ func TestIT12_LogScrub(t *testing.T) {
 	t.Cleanup(func() { assert.NoError(t, admin.AddSecret(grantedVariable, secret)) })
 	require.NoError(t, admin.AddSecret(grantedVariable, logSecret))
 	useHostIdentity(t, applianceURL)
-	logs := captureLogs(t)
+	logs := conjurtest.CaptureLogs(t)
 
 	provider := newConjurProvider(t)
 	values, err := provider.GetValues(grantedVariable, missingVariable)
@@ -166,10 +131,10 @@ func TestIT13_ConjurBlockedAfterStartup(t *testing.T) {
 	realURL := conjurApplianceURL(t)
 	addSecrets(t, realURL)
 	useHostIdentity(t, realURL)
-	blocker := newBlockableProxy(t, realURL)
+	blocker := conjurtest.NewBlockableProxy(t, realURL)
 	// The proxy is on localhost, which the test certificate names.
 	t.Setenv("CONJUR_APPLIANCE_URL", blocker.URL())
-	logs := captureLogs(t)
+	logs := conjurtest.CaptureLogs(t)
 
 	port := startRelayBroker(t, internallog.NewWithOptions(logs, "", true))
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -263,76 +228,4 @@ func relayRequest(t *testing.T, port int, target string) (int, []byte) {
 	body, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
 	return resp.StatusCode, body
-}
-
-// blockableProxy forwards TCP connections on localhost to Conjur until it is
-// blocked, after which nothing is listening and open connections are closed.
-type blockableProxy struct {
-	listener net.Listener
-	target   string
-	mu       sync.Mutex
-	blocked  bool
-	conns    []net.Conn
-}
-
-func newBlockableProxy(t *testing.T, applianceURL string) *blockableProxy {
-	t.Helper()
-
-	u, err := url.Parse(applianceURL)
-	require.NoError(t, err)
-	target := u.Host
-	if u.Port() == "" {
-		target = net.JoinHostPort(u.Hostname(), "443")
-	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	p := &blockableProxy{listener: listener, target: target}
-	go p.serve()
-	t.Cleanup(p.Block)
-	return p
-}
-
-// URL is the https appliance URL that goes through the proxy.
-func (p *blockableProxy) URL() string {
-	return fmt.Sprintf("https://localhost:%d", p.listener.Addr().(*net.TCPAddr).Port)
-}
-
-func (p *blockableProxy) serve() {
-	for {
-		client, err := p.listener.Accept()
-		if err != nil {
-			return
-		}
-		upstream, err := net.Dial("tcp", p.target)
-		if err != nil {
-			_ = client.Close()
-			continue
-		}
-		p.mu.Lock()
-		if p.blocked {
-			// Block() ran after Accept returned: don't let this
-			// connection outlive it.
-			p.mu.Unlock()
-			_ = client.Close()
-			_ = upstream.Close()
-			return
-		}
-		p.conns = append(p.conns, client, upstream)
-		p.mu.Unlock()
-		go func() { _, _ = io.Copy(upstream, client); _ = upstream.Close() }()
-		go func() { _, _ = io.Copy(client, upstream); _ = client.Close() }()
-	}
-}
-
-// Block stops accepting connections and closes the open ones. It can be called
-// more than once.
-func (p *blockableProxy) Block() {
-	_ = p.listener.Close()
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.blocked = true
-	for _, c := range p.conns {
-		_ = c.Close()
-	}
-	p.conns = nil
 }

@@ -1,0 +1,46 @@
+#!/bin/bash
+# Runs in the tools container, from ../test: runs IT-07 as a Job, streams its
+# output and exits with the test's result.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+. ./utils.sh
+connect_cluster
+
+# A Job of an earlier run would be reused, and report its result.
+kubectl -n "$TEST_NAMESPACE" delete job it07 --ignore-not-found --wait >/dev/null
+
+sed "s|image: $TEST_IMAGE|image: $(cat "$state_dir/test-image")|" manifests/test-job.yaml |
+  kubectl apply -f - >/dev/null
+
+# Wait for the pod to start, then stream its output until it exits.
+phase=""
+for _ in $(seq 60); do
+  phase="$(kubectl -n "$TEST_NAMESPACE" get pod -l job-name=it07 -o jsonpath='{.items[0].status.phase}' 2>/dev/null || true)"
+  [[ "$phase" == Running || "$phase" == Succeeded || "$phase" == Failed ]] && break
+  sleep 2
+done
+if [[ "$phase" != Running && "$phase" != Succeeded && "$phase" != Failed ]]; then
+  echo "ERROR: the IT-07 pod did not start (phase '${phase:-none}')"
+  kubectl -n "$TEST_NAMESPACE" describe pod -l job-name=it07 | tail -20
+  exit 1
+fi
+kubectl -n "$TEST_NAMESPACE" logs -f job/it07 || true
+
+# The Job's activeDeadlineSeconds bounds this wait.
+for _ in $(seq 480); do
+  succeeded="$(kubectl -n "$TEST_NAMESPACE" get job it07 -o jsonpath='{.status.succeeded}' 2>/dev/null || true)"
+  failed="$(kubectl -n "$TEST_NAMESPACE" get job it07 -o jsonpath='{.status.failed}' 2>/dev/null || true)"
+  if [[ "${succeeded:-0}" -ge 1 ]]; then
+    exit 0
+  fi
+  if [[ "${failed:-0}" -ge 1 ]]; then
+    echo "ERROR: IT-07 failed"
+    kubectl -n "$TEST_NAMESPACE" describe job it07 | tail -20
+    exit 1
+  fi
+  sleep 2
+done
+
+echo "ERROR: IT-07 did not finish"
+exit 1

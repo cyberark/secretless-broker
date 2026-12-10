@@ -1,0 +1,22 @@
+#!/bin/bash
+# Runs in the tools container, from ../stop: deletes the kind cluster and the
+# run's state, unless KEEP_KIND=true.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+. ./utils.sh
+
+name="$(cluster_name)"
+if [[ "${KEEP_KIND:-false}" == true ]]; then
+  echo "KEEP_KIND=true: keeping kind cluster $name (KUBECONFIG=$KUBECONFIG)"
+  exit 0
+fi
+
+announce "Deleting kind cluster $name"
+kind delete cluster --name "$name" --kubeconfig "$KUBECONFIG"
+# Keep the record of the cluster's name if it is still there, for a retry.
+if kind get clusters | grep -qx "$name"; then
+  echo "ERROR: kind cluster $name was not deleted"
+  exit 1
+fi
+rm -rf "$state_dir"

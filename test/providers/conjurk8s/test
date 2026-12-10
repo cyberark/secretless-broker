@@ -1,0 +1,9 @@
+#!/bin/bash
+# Runs IT-07 as a Job in the kind cluster created by start, streams its output
+# and exits with the test's result. Runs container/run-test in the tools container.
+set -euo pipefail
+
+cd "$(dirname "$0")"
+. ./utils.sh
+
+in_tools_container run-test

@@ -1,0 +1,41 @@
+# IT-07 (authn-jwt variant): the authn-jwt authenticator it07, the host the test
+# logs in as and the secret it reads. The authenticator's variables (public-keys,
+# issuer, ...) get their values from the test, which generates the signing key.
+- !policy
+  id: conjur/authn-jwt/it07
+  body:
+  - !webservice
+
+  - !variable public-keys
+  - !variable issuer
+  # The host is the one named by the JWT's sub claim, in the identity-path policy.
+  - !variable token-app-property
+  - !variable identity-path
+
+  - !group apps
+
+  - !permit
+    role: !group apps
+    privilege: [ read, authenticate ]
+    resource: !webservice
+
+- !policy
+  id: jwt-apps
+  body:
+  # authn-jwt requires a host to carry at least one claim annotation; the sub
+  # claim of the test's JWT must equal it.
+  - !host
+    id: it07
+    annotations:
+      authn-jwt/it07/sub: it07
+
+- !grant
+  role: !group conjur/authn-jwt/it07/apps
+  member: !host jwt-apps/it07
+
+- !variable it07/secret
+
+- !permit
+  role: !host jwt-apps/it07
+  privilege: [ read, execute ]
+  resource: !variable it07/secret

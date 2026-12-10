@@ -1,0 +1,72 @@
+# The IT-07 test, run by ./test in the namespace that Conjur's authn-k8s policy
+# grants (see policy.yml). The container name, namespace and service account
+# must match the host's annotations.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: it07
+  namespace: it07
+---
+# Lets Conjur look up and exec into the test pod, with the ClusterRole created
+# by the conjur-oss chart.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: conjur-authenticator
+  namespace: it07
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: conjur-conjur-authenticator
+subjects:
+  - kind: ServiceAccount
+    name: conjur-conjur-oss
+    namespace: conjur
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: it07
+  namespace: it07
+spec:
+  backoffLimit: 0
+  # Covers a cold `go test -race` compile (-timeout bounds only the run).
+  activeDeadlineSeconds: 900
+  template:
+    spec:
+      serviceAccountName: it07
+      restartPolicy: Never
+      containers:
+        - name: it07
+          image: secretless-dev:latest
+          imagePullPolicy: Never
+          securityContext:
+            runAsUser: 777
+          command: ["go", "test", "-race", "-tags", "integration", "-v", "-run", "TestIT07", "-timeout", "4m", "./test/providers/conjurk8s/"]
+          env:
+            - name: MY_POD_NAME
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+            - name: MY_POD_NAMESPACE
+              valueFrom: { fieldRef: { fieldPath: metadata.namespace } }
+            - name: CONJUR_APPLIANCE_URL
+              value: https://conjur-conjur-oss.conjur.svc.cluster.local
+            - name: CONJUR_ACCOUNT
+              value: dev
+            - name: CONJUR_AUTHN_LOGIN
+              value: host/conjur/authn-k8s/it07/apps/it07
+            - name: IT07_AUTHENTICATOR_ID
+              value: it07
+            - name: CONJUR_SSL_CERTIFICATE
+              valueFrom: { configMapKeyRef: { name: conjur-cert, key: ssl-certificate } }
+            - name: CONJURRC
+              value: /tmp/conjurrc
+            - name: HOME
+              value: /tmp
+            - name: GOCACHE
+              value: /tmp/go-cache
+          volumeMounts:
+            - { name: conjur-token, mountPath: /run/conjur }
+            - { name: conjur-client-cert, mountPath: /etc/conjur/ssl }
+      volumes:
+        - { name: conjur-token, emptyDir: { medium: Memory } }
+        - { name: conjur-client-cert, emptyDir: { medium: Memory } }

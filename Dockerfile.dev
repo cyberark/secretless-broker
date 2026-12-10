@@ -62,9 +62,11 @@ COPY vendo[r]/ /secretless/vendor/
 # of secretless-dev as dev environment + secretless repo snapshot +
 # binaries, you'll need to fix them all
 
-# TODO: Expand this with build args when we support other arches
+# The architecture defaults to amd64; override it with --build-arg GOARCH=...
+# to build for another one, e.g. arm64
+ARG GOARCH=amd64
 ENV GOOS=linux \
-    GOARCH=amd64 \
+    GOARCH=$GOARCH \
     CGO_ENABLED=1
 
 # secretless source files

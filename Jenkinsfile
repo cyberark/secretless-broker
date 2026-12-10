@@ -195,6 +195,11 @@ pipeline {
             infrapool.agentPut from: "vendor", to: "${WORKSPACE}"
             infrapool.agentPut from: "go.*", to: "${WORKSPACE}"
             infrapool.agentPut from: "/root/go", to: "/var/lib/jenkins"
+            // agentPut copies the submodule's .git pointer file but not
+            // .git/modules, so git (and go-bom's VCS stamping) fails with
+            // exit 128. The agent only needs the source files, so drop the
+            // dangling pointer and git treats the directory as plain files.
+            infrapool.agentSh 'rm -f third_party/go-mssqldb/.git'
           }
         }
       }

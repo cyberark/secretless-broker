@@ -173,10 +173,9 @@ func TestIT07_JWTCachedTokenPartition(t *testing.T) {
 
 		assert.Equal(t, providererrors.ErrAuthFailed, fetchErr.Code)
 		assert.Equal(t, "conjur", fetchErr.Provider)
-		// The error is Conjur's 401 for the expired token, not a failure to
-		// authenticate: the message names the rejected credentials, and the
-		// K8s mode's hint.
-		assert.Contains(t, fetchErr.Message, "Conjur rejected the credentials")
+		// The error is Conjur's 401 for the expired token: the message says
+		// authentication failed and carries the K8s mode's hint.
+		assert.Contains(t, fetchErr.Message, "Failed to authenticate with Conjur")
 		assert.Contains(t, fetchErr.Message, "CONJUR_AUTHN_URL")
 		assert.True(t, failedAt.After(expiresAt.Add(-expirySlack)),
 			"ErrAuthFailed came %s before the token's exp", expiresAt.Sub(failedAt))

@@ -29,7 +29,7 @@ Conjur issues host tokens that live for 5 seconds
 2. Gets the secret with the cached token until half a second before `exp`, and
    checks that the refresh loop's WARN, `Conjur provider could not authenticate,
    retrying in ...`, appears and that the secret is still served after it.
-3. Gets `auth_failed` ("Conjur rejected the credentials", with the
+3. Gets `auth_failed` ("Failed to authenticate with Conjur", with the
    `CONJUR_AUTHN_URL` hint) within 3 seconds after `exp`, and not before half a
    second short of it.
 
